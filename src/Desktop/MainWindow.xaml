@@ -26,7 +26,7 @@
                 <ListBox x:Name="Navigation" SelectionChanged="Navigate" ItemContainerStyle="{StaticResource SidebarItem}"
                          Background="Transparent" BorderThickness="0" FontSize="13" ScrollViewer.HorizontalScrollBarVisibility="Disabled"
                          AutomationProperties.Name="PaperBridge navigation">
-                    <ListBoxItem Content="Print documents" Tag="5" Visibility="Collapsed"/>
+                    <ListBoxItem Content="Print documents" Tag="5"/>
                     <ListBoxItem Content="Printer access" Tag="1"/>
                     <ListBoxItem Content="Job evidence" Tag="6"/>
                     <ListBoxItem Content="Overview" Tag="0" Visibility="Collapsed"/>
@@ -139,6 +139,40 @@
                                 <StackPanel>
                                     <TextBlock x:Name="PrinterDetailName" Text="Select a printer" Style="{StaticResource CardTitle}"/>
                                     <TextBlock x:Name="PrinterDetail" Text="Choose a queue to see status, capabilities and source." Style="{StaticResource Muted}"/>
+                                    <Expander x:Name="PaperRoutingPanel" Header="Paper and tray routing" Margin="0,12,0,0" IsEnabled="False">
+                                        <StackPanel Margin="0,8,0,0">
+                                            <TextBlock x:Name="PaperRoutingStatus" Style="{StaticResource Muted}" AutomationProperties.LiveSetting="Polite"/>
+                                            <ListBox x:Name="PaperRoutes" DisplayMemberPath="Label" MaxHeight="116" Margin="0,8,0,5"
+                                                     AutomationProperties.Name="Saved paper and tray mappings" SelectionChanged="OnPaperRouteSelected"/>
+                                            <WrapPanel>
+                                                <StackPanel Margin="0,0,10,8">
+                                                    <Label Content="_Paper size" Target="{Binding ElementName=RoutePaper}" Padding="0,0,0,3"/>
+                                                    <ComboBox x:Name="RoutePaper" Width="145" DisplayMemberPath="Name" SelectionChanged="OnRoutePaperChanged"/>
+                                                </StackPanel>
+                                                <StackPanel Margin="0,0,10,8">
+                                                    <Label Content="Windows _source" Target="{Binding ElementName=RouteTray}" Padding="0,0,0,3"/>
+                                                    <ComboBox x:Name="RouteTray" Width="230" DisplayMemberPath="Label"/>
+                                                </StackPanel>
+                                            </WrapPanel>
+                                            <WrapPanel x:Name="RouteCustom" Visibility="Collapsed">
+                                                <StackPanel Margin="0,0,10,8">
+                                                    <Label Content="Short edge (mm)" Target="{Binding ElementName=RouteWidth}" Padding="0,0,0,3"/>
+                                                    <TextBox x:Name="RouteWidth" Width="110" Padding="6"/>
+                                                </StackPanel>
+                                                <StackPanel Margin="0,0,10,8">
+                                                    <Label Content="Long edge (mm)" Target="{Binding ElementName=RouteHeight}" Padding="0,0,0,3"/>
+                                                    <TextBox x:Name="RouteHeight" Width="110" Padding="6"/>
+                                                </StackPanel>
+                                            </WrapPanel>
+                                            <WrapPanel>
+                                                <Button x:Name="SavePaperRoute" Content="Save tray mapping" Click="SaveTrayRoute"/>
+                                                <Button x:Name="RemovePaperRoute" Content="Remove selected mapping" Click="RemoveTrayRoute" IsEnabled="False"/>
+                                                <Button x:Name="MixedPaperButton" Content="Enable mixed PDF sizes" Click="ToggleMixedPaper" IsEnabled="False"/>
+                                            </WrapPanel>
+                                            <TextBlock x:Name="PaperRoutingIssue" Style="{StaticResource Muted}" AutomationProperties.LiveSetting="Polite"/>
+                                            <TextBlock Text="Load and configure the matching stock in the printer. Mixed PDFs use each selected page’s PDF paper size, with one loaded source per size. Single-size documents use the job’s selected paper." Style="{StaticResource Muted}" Margin="0,5,0,0"/>
+                                        </StackPanel>
+                                    </Expander>
                                     <Label Content="Physical alias group" Target="{Binding ElementName=PhysicalGroup}" Padding="0,12,0,4"/>
                                     <WrapPanel>
                                         <TextBox x:Name="PhysicalGroup" Width="180" Padding="6" Margin="0,0,8,8"/>
@@ -165,7 +199,7 @@
                             <Border Style="{StaticResource Panel}">
                                 <StackPanel>
                                     <TextBlock Text="Print a test target" Style="{StaticResource CardTitle}"/>
-                                    <TextBlock x:Name="CalibrationQueue" Text="Select a physical printer on the Print files page." Style="{StaticResource Muted}" Margin="0,0,0,9"/>
+                                    <TextBlock x:Name="CalibrationQueue" Text="Select a physical printer on the Print documents page." Style="{StaticResource Muted}" Margin="0,0,0,9"/>
                                     <TextBlock Text="Load the selected paper. After printing, check the reference sheet and record the result." Style="{StaticResource Muted}" Margin="0,0,0,10"/>
                                     <WrapPanel>
                                         <Button x:Name="CalibrationButton" Click="PrintCalibrationTarget" Style="{StaticResource Primary}" Content="Print _test target" IsEnabled="False"/>

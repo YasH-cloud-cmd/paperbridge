@@ -115,14 +115,15 @@ public partial class MainWindow
             LocalPreview.Source = null;
         }
         else if (LocalPreview.Source is null) ShowLocalPreview(current.File);
-        if (!checkingPrint) PreflightSummary.Text = localCheckIssue ?? current?.File.Summary ??
+        var printerSummary = current?.Printers.FirstOrDefault(result => queue is not null && SameQueue(queue, result.Queue))?.Summary;
+        if (!checkingPrint) PreflightSummary.Text = localCheckIssue ?? printerSummary ?? current?.File.Summary ??
             (localDocument is null ? "Add a file to see its preview and sheet count." :
                 !validInputs ? "Enter valid paper dimensions and a copy count between 1 and 99." : "Check this file to see its preview and sheet count.");
         UpdatePrinterSuggestion(queue, current);
         PauseButton.IsEnabled = printEngine is not null;
         PauseButton.Content = printEngine?.Paused == true ? "Resume printing" : "Pause printing";
         CalibrationButton.IsEnabled = calibrationAllowed && !calibrationInProgress && printEngine is { IsBusy: false, Paused: false };
-        CalibrationQueue.Text = queue is null || !modeAvailable ? "Choose a physical printer and paper options on Print files." :
+        CalibrationQueue.Text = queue is null || !modeAvailable ? "Choose a physical printer and paper options on Print documents." :
             HasOpenCalibration(queue) ? $"Review the preceding calibration for {queue.Name} before printing another test." :
             settings.InMaintenance(queue, latestQueues) ? $"{queue.Name} is under maintenance." :
             $"{queue.Name}  ·  {mode.WidthMm:g} × {mode.HeightMm:g} mm  ·  {mode.Orientation}  ·  {mode.Ink}  ·  {mode.Binding}";
@@ -201,14 +202,14 @@ public partial class MainWindow
         populatedOptions = profile;
         var tray = TrayPicker.SelectedItem;
         var resolution = ResolutionPicker.SelectedItem;
-        TrayPicker.ItemsSource = Choices(profile?.Trays);
+        TrayPicker.ItemsSource = Choices(profile?.Trays, "Automatic");
         ResolutionPicker.ItemsSource = Choices(profile?.Resolution);
         TrayPicker.SelectedItem = tray;
         ResolutionPicker.SelectedItem = resolution;
         if (TrayPicker.SelectedIndex < 0) TrayPicker.SelectedIndex = 0;
         if (ResolutionPicker.SelectedIndex < 0) ResolutionPicker.SelectedIndex = 0;
-        static string[] Choices(string? values) => values is null or "Unavailable" ? ["Driver default"] :
-            ["Driver default", .. values.Split(", ", StringSplitOptions.RemoveEmptyEntries).Where(value => !value.Contains(" more"))];
+        static string[] Choices(string? values, string defaultLabel = "Driver default") => values is null or "Unavailable" ? [defaultLabel] :
+            [defaultLabel, .. values.Split(", ", StringSplitOptions.RemoveEmptyEntries).Where(value => !value.Contains(" more"))];
     }
 
     private void StepCopies(object sender, RoutedEventArgs e)

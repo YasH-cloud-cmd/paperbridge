@@ -128,7 +128,6 @@ internal sealed class PrintEngine : IDisposable
         var results = new List<LocalPrinterCheck>();
         var candidates = LocalPrintCheck.Candidates(queues, queue => !station.InMaintenance(queue, queues)).ToArray();
         var ordered = candidates.OrderByDescending(queue => queue.Name == selected?.Name).Take(8);
-        var segments = Segments.Group(options.Mode, options.Plan(document.PageCount));
         if (selected is not null && !candidates.Any(queue => queue.Name == selected.Name))
             results.Add(new(selected, "This queue is no longer available, reports a fault, or is under maintenance."));
         foreach (var queue in ordered)
@@ -138,8 +137,10 @@ internal sealed class PrintEngine : IDisposable
             {
                 if (ledger.HasDestinationHold(queue, station, queues))
                     throw new InvalidOperationException("Resolve the preceding uncertain job on this printer.");
+                var policy = station.PaperRouting.GetValueOrDefault(queue.Name);
+                var segments = PlanMedia(queue, options, document, policy, shopJob: false);
                 _ = Preflight(queue, segments, document);
-                results.Add(new(queue, null));
+                results.Add(new(queue, null, LocalPrintCheck.PageSummary(document, options, segments, policy)));
             }
             catch (Exception error) when (error is InvalidOperationException or ArgumentException or System.Printing.PrintSystemException or
                 System.ComponentModel.Win32Exception or UnauthorizedAccessException)
@@ -176,7 +177,7 @@ internal sealed class PrintEngine : IDisposable
         PrintOptions options, DateTimeOffset until, CancellationToken token)
     {
         ValidateFile(file);
-        var segments = Segments.Group(options.Mode, options.Plan(file.PageCount));
+        _ = options.Plan(file.PageCount);
         var key = CacheKey(shop.ToString(), id, JobIntent(order, printerId, file, options), file);
         if (Paused || ledger.FindDocument(id) is not null) return "Unavailable";
         if (preparedCache.Contains(key)) return "Prepared";
@@ -202,7 +203,8 @@ internal sealed class PrintEngine : IDisposable
             await Download(file, path, until, deadline.Token).ConfigureAwait(false);
             var document = await DocumentPreparation.RunWorker(path, work, options, deadline.Token).ConfigureAwait(false);
             if (document.PageCount != file.PageCount) return "PageCountMismatch";
-            Preflight(route.Queue, segments, document);
+            var policy = settings().PaperRouting.GetValueOrDefault(route.Queue.Name);
+            Preflight(route.Queue, PlanMedia(route.Queue, options, document, policy, shopJob: true), document);
             if (!deadline.IsCancellationRequested && preparedCache.Store(key, until, document, work)) return "Prepared";
             return "Unavailable";
         }
@@ -257,14 +259,15 @@ internal sealed class PrintEngine : IDisposable
                 var workspace = workspaces.WaitAsync(cancellation.Token);
                 changed();
                 _ = Task.Run(() => Execute(accepted.Job, target, options, file, source, startBy, destination,
-                    approval, ticket, workspace, cancellation.Token));
+                    approval, ticket, workspace, local.PaperRouting.GetValueOrDefault(target.Name), cancellation.Token));
             }
             return accepted.Job;
         }
     }
 
     private async Task Execute(PrintJob job, WindowsQueue target, PrintOptions options, AuthorizedFile? file, string source, DateTimeOffset startBy,
-        string destination, LocalPrintApproval? approval, SubmissionOrder.Ticket order, Task reservation, CancellationToken token)
+        string destination, LocalPrintApproval? approval, SubmissionOrder.Ticket order, Task reservation,
+        PrinterPaperRouting? paperPolicy, CancellationToken token)
     {
         var id = Guid.Parse(job.Id);
         var work = Path.Combine(workRoot, id.ToString("N"));
@@ -315,7 +318,6 @@ internal sealed class PrintEngine : IDisposable
                 throw new InvalidOperationException("PAGE_COUNT_MISMATCH: The rendered page count differs from the approved order.");
             if (approval is not null && approval.PageCount != document.PageCount)
                 throw new InvalidOperationException("PAGE_COUNT_MISMATCH: The rendered page count changed. Check the local document again.");
-            var segments = Segments.Group(options.Mode, options.Plan(document.PageCount));
             var prepared = document.Pages.ToDictionary(page => page.Number);
             var waiting = Stopwatch.GetTimestamp();
             await order.WaitAsync(token).ConfigureAwait(false);
@@ -324,13 +326,14 @@ internal sealed class PrintEngine : IDisposable
             var inventory = Inventory.Snapshot;
             var driverCheck = Stopwatch.GetTimestamp();
             var current = RevalidateDestination();
+            var segments = PlanMedia(current, options, document, paperPolicy, shopJob: file is not null);
             var modes = Preflight(current, segments, document);
             BridgeTiming.Elapsed("driver-validation", driverCheck);
             for (var index = 0; index < segments.Count; index++)
             {
                 var latest = settings();
                 if (Paused || DateTimeOffset.UtcNow >= startBy || PrinterDestination.Resolve(target, latest) != destination ||
-                    latest.InMaintenance(target, inventory) ||
+                    latest.InMaintenance(target, inventory) || MediaPolicyChanged(latest) ||
                     file is not null && !latest.ShopPrinters.Contains(target.Name))
                     throw new InvalidOperationException("The print station, printer, or authorization changed before another segment.");
                 token.ThrowIfCancellationRequested();
@@ -355,7 +358,7 @@ internal sealed class PrintEngine : IDisposable
                             token.ThrowIfCancellationRequested();
                             var effective = settings();
                             if (Paused || DateTimeOffset.UtcNow >= startBy || PrinterDestination.Resolve(target, effective) != destination ||
-                                effective.InMaintenance(target, Inventory.Snapshot) ||
+                                effective.InMaintenance(target, Inventory.Snapshot) || MediaPolicyChanged(effective) ||
                                 file is not null && !effective.ShopPrinters.Contains(target.Name))
                                 throw new InvalidOperationException("The printer policy or authorization changed before submission.");
                             job = ledger.BeginSegment(job, ordinal, segment, marker);
@@ -392,12 +395,16 @@ internal sealed class PrintEngine : IDisposable
             changed();
         }
 
+        bool MediaPolicyChanged(StationSettings station) =>
+            !ReferenceEquals(paperPolicy, station.PaperRouting.GetValueOrDefault(target.Name));
+
         WindowsQueue RevalidateDestination()
         {
             token.ThrowIfCancellationRequested();
             var station = settings();
             if (Paused || DateTimeOffset.UtcNow >= startBy || PrinterDestination.Resolve(target, station) != destination ||
-                station.InMaintenance(target, Inventory.Snapshot) || ledger.HasDestinationHold(target, station, Inventory.Snapshot) ||
+                station.InMaintenance(target, Inventory.Snapshot) || MediaPolicyChanged(station) ||
+                ledger.HasDestinationHold(target, station, Inventory.Snapshot) ||
                 file is not null && !station.ShopPrinters.Contains(target.Name))
                 throw new InvalidOperationException("The exact printer, printer policy, or authorization is no longer available.");
             var actual = WindowsQueues.ReadQueue(target.Name);
@@ -441,6 +448,22 @@ internal sealed class PrintEngine : IDisposable
         if (copied != expected.Length || LocalFileStamp.Read(source) != expected)
             throw new InvalidOperationException("This file changed. Check it again before printing.");
         return (local, Convert.ToHexStringLower(hash.GetHashAndReset()));
+    }
+
+    private static IReadOnlyList<PrintSegment> PlanMedia(WindowsQueue queue, PrintOptions options, PreparedDocument document,
+        PrinterPaperRouting? policy, bool shopJob)
+    {
+        if (policy is not null && !policy.Matches(queue, DriverProfiles.Version(queue)))
+            throw new PrintValidationException("MEDIA_MISMATCH", "Review the tray mappings after the Windows printer or driver changed.");
+        var segments = PaperRouting.Plan(options, document, policy, shopJob);
+        if (policy is not null)
+        {
+            var usedTrays = segments.Select(segment => segment.Mode.Tray).Distinct();
+            var mappedTrays = policy.Routes.Select(route => route.Tray).Where(tray => usedTrays.Contains(tray.Key)).Distinct().ToArray();
+            if (mappedTrays.Length > 0 && !mappedTrays.All(DriverProfiles.ReadPaperTrays(queue).Contains))
+                throw new PrintValidationException("MEDIA_MISMATCH", "A configured tray changed or disappeared. Review the tray mappings.");
+        }
+        return segments;
     }
 
     private Dictionary<PrintMode, (NativePrint.DriverMode, PhysicalAdjustment, PhysicalAdjustment)> Preflight(

@@ -2,12 +2,13 @@ using System;
 using System.Linq;
 using System.Printing;
 using System.Runtime.InteropServices;
+using System.Drawing.Printing;
 
 namespace PaperBridge;
 
 internal sealed record DriverForm(string Name, int WidthUm, int HeightUm);
 internal sealed record DriverProfile(string Forms, string Trays, string Resolution, string Sides, string Colours,
-    string Version, DateTimeOffset Observed, DriverForm[] PaperForms);
+    string Version, DateTimeOffset Observed, DriverForm[] PaperForms, WindowsPaperTray[]? PaperTrays = null);
 
 internal static class DriverProfiles
 {
@@ -17,7 +18,6 @@ internal static class DriverProfiles
         using var printer = queue.Name.StartsWith(@"\\", StringComparison.Ordinal)
             ? new PrintQueue(spooler, queue.Name) : spooler.GetPrintQueue(queue.Name);
         var capabilities = printer.GetPrintCapabilities();
-        var driverVersion = DeviceCapabilities(queue.Name, queue.Port, 11, IntPtr.Zero, IntPtr.Zero);
         const double umPerDip = 25400.0 / 96;
         var paperForms = capabilities.PageMediaSizeCapability
             .Where(size => size.Width is > 0 and < 10000 && size.Height is > 0 and < 10000)
@@ -42,7 +42,25 @@ internal static class DriverProfiles
                 OutputColor.Grayscale => "Grayscale",
                 OutputColor.Monochrome => "Monochrome",
                 _ => null
-            })), driverVersion >= 0 ? $"0x{driverVersion:X}" : "Unavailable", DateTimeOffset.UtcNow, paperForms);
+            })), Version(queue), DateTimeOffset.UtcNow, paperForms, ReadPaperTrays(queue));
+    }
+
+    public static string Version(WindowsQueue queue)
+    {
+        var version = DeviceCapabilities(queue.Name, queue.Port, 11, IntPtr.Zero, IntPtr.Zero);
+        return version >= 0 ? $"0x{version:X}" : "Unavailable";
+    }
+
+    public static WindowsPaperTray[] ReadPaperTrays(WindowsQueue queue)
+    {
+        var printer = new PrinterSettings { PrinterName = queue.Name };
+        if (!printer.IsValid) return [];
+        return printer.PaperSources.Cast<PaperSource>()
+            .Where(source => source.RawKind is > 0 and <= ushort.MaxValue and not (4 or 6 or 7 or 15) &&
+                !string.IsNullOrWhiteSpace(source.SourceName))
+            .Select(source => new WindowsPaperTray((ushort)source.RawKind, source.SourceName.Trim()))
+            .GroupBy(source => source.Id).Where(group => group.Select(source => source.Name).Distinct().Count() == 1)
+            .Select(group => group.First()).ToArray();
     }
 
     private static string Join(System.Collections.Generic.IEnumerable<string?> values)

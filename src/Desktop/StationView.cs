@@ -174,6 +174,7 @@ public partial class MainWindow
         ShopPrinterButton.Content = queue is not null && settings.ShopPrinters.Contains(queue.Name) ? "Disable for shop" : "Enable for shop";
         PrinterDetailName.Text = queue?.Name ?? "Select a printer";
         var cached = queue is not null && SameQueue(queue, selectedProfileQueue) ? selectedProfile : null;
+        UpdatePaperRoutingControls(queue, cached);
         SetAdvancedOptions(cached);
         UpdatePrintSetup();
         if (queue is null)

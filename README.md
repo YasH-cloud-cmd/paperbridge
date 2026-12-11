@@ -49,6 +49,18 @@ Select A4, A3, A5, A6, Letter, Legal, Tabloid, 4 × 6 photo, or custom dimension
 
 The scheduler permits two active print destinations. Windows queue aliases with the same port share a lane. The overview reports live ledger totals, and the print queue can refresh evidence for its original Windows jobs.
 
+### Automatic paper and tray selection
+
+1. In Windows and at the printer, set each tray to the stock it physically contains. In PaperBridge, open **Diagnostics → Printer access**, select the physical queue and expand **Paper and tray routing**.
+2. Select **A3**, **A4**, **A5**, **Legal**, or **Custom** and select the matching Windows source. Save each mapping. For custom forms, enter the short and long edges in millimetres. The driver must accept those dimensions and the chosen source.
+3. For a printer with at least two distinct loaded sources, enable **Mixed PDF sizes**. Use **Print documents → Check file and printers** to see how many sheets, blank duplex backs and copies will be printed and which tray each size will use. Qualify the setup with a physical test.
+
+On a configured queue, automatic routing stops an unmapped size or a rejected driver setting before the first segment reaches Windows. Queues without mappings continue to use Windows tray selection. PaperBridge validates the selected source and effective geometry through the Windows driver. Consult the printer's panel to verify which stock is physically loaded.
+
+Mixed-size mode applies when the selected pages include multiple PDF sheet sizes. PaperBridge reads stock from each PDF MediaBox and preserves the rendered content area, document orientation, selected page order and collated copies. Duplex breaks at a stock change and leaves a blank back when needed. A mixed PDF needs a different mapped source for each size. In a shop job, the signed order's size must be present among those selected pages. Leave the mixed option off when the shop offers one selected stock for the entire document. A single selected stock still uses the paper specified in the job.
+
+The existing PaperPrint website fields, pricing and signed V1 contract need no change for this station setting. The current website size selector covers A3, A4, A5 and Legal. Standalone custom jobs can be configured in **Print documents**. A mixed PDF can include an additional driver-supported custom size if the station has that exact mapping. Enable mixed stock for customer jobs only where the shop intends to fulfil and price them under its current order policy.
+
 ### Calibration and device information
 
 Ordinary shop jobs validate the effective Windows driver mode. Saved corrections apply only when the queue, driver, port, revision and mode match. Printer access diagnostics retain optional reference-sheet checks and precision correction.

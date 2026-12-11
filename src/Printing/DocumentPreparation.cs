@@ -18,7 +18,7 @@ using Windows.Storage.Streams;
 
 namespace PaperBridge;
 
-internal sealed record PreparedPage(int Number, double WidthMm, double HeightMm);
+internal sealed record PreparedPage(int Number, double WidthMm, double HeightMm, double? StockWidthMm = null, double? StockHeightMm = null);
 internal sealed record PreparedDocument(int PageCount, IReadOnlyList<PreparedPage> Pages);
 
 internal static class DocumentPreparation
@@ -157,7 +157,11 @@ internal static class DocumentPreparation
             using var outputFile = File.Create(PagePath(work, number));
             using var input = stream.GetInputStreamAt(0).AsStreamForRead();
             await input.CopyToAsync(outputFile).ConfigureAwait(false);
-            pages.Add(new PreparedPage(number, size.Width * 25.4 / 96, size.Height * 25.4 / 96));
+            var mediaBox = page.Dimensions.MediaBox;
+            var swap = page.Rotation is PdfPageRotation.Rotate90 or PdfPageRotation.Rotate270;
+            pages.Add(new PreparedPage(number, size.Width * 25.4 / 96, size.Height * 25.4 / 96,
+                (swap ? mediaBox.Height : mediaBox.Width) * 25.4 / 96,
+                (swap ? mediaBox.Width : mediaBox.Height) * 25.4 / 96));
         }
         return new PreparedDocument(count, pages);
     }

@@ -33,7 +33,7 @@ internal static class SelfTest
             VerifyUi(args);
             RunChecks().GetAwaiter().GetResult();
             File.WriteAllLines(path, new[] {
-                "PASS: Local file inspection and preview, physical-only printer candidate ranking, WPF navigation, PDF/JPEG/PNG/TXT preparation, website layout parity, named-form enforcement, print recovery ledger, Windows queue discovery and signed local WebSocket sessions."
+                "PASS: Local file inspection and preview, physical-only printer candidate ranking, WPF navigation, PDF/JPEG/PNG/TXT preparation, mixed PDF stock and tray planning, named-form and source substitution checks, print recovery ledger, Windows queue discovery and signed local WebSocket sessions."
             }.Concat(measurements));
             return 0;
         }
@@ -69,6 +69,8 @@ internal static class SelfTest
             }
             status.Close();
             var window = new MainWindow(station);
+            Check(window.Navigation.Items.OfType<System.Windows.Controls.ListBoxItem>().Any(item =>
+                Equals(item.Tag, "5") && item.Visibility == Visibility.Visible), "Print documents is accessible from diagnostics");
             window.ShowPage(4);
             Check(window.Views.SelectedIndex == 4, "Diagnostics opens its connection and support view");
             var surface = (FrameworkElement)window.Content;
@@ -250,6 +252,7 @@ internal static class SelfTest
             var a4 = new System.Printing.PageMediaSize(System.Printing.PageMediaSizeName.ISOA4, 210 * dip, 297 * dip);
             var a3 = new System.Printing.PageMediaSize(System.Printing.PageMediaSizeName.ISOA3, 297 * dip, 420 * dip);
             var a3Request = mode with { WidthUm = 297000, HeightUm = 420000 };
+            CheckPaperRouting(folder.FullName, mode);
             Check(NativePrint.SelectPaper(a3Request, [a4, a3]).PageMediaSizeName == System.Printing.PageMediaSizeName.ISOA3,
                 "A3 takes precedence over the driver's first A4 form");
             MustThrow<PrintValidationException>(() => NativePrint.SelectPaper(a3Request, [a4]));
@@ -380,6 +383,68 @@ internal static class SelfTest
         }
     }
 
+    private static void CheckPaperRouting(string folder, PrintMode mode)
+    {
+        var sizes = new[] { new PaperDimensions(210000, 297000), new(297000, 420000), new(148000, 210000),
+            new(215900, 355600), new(182400, 256700) };
+        var routes = sizes.Select((size, i) => new PaperTrayRoute(size, new WindowsPaperTray((ushort)(256 + i), $"Tray {i + 1}"))).ToArray();
+        var policy = new PrinterPaperRouting("Driver", "Port", "0x1", true, routes);
+        var options = new PrintOptions(mode, 2, "");
+        var document = new PreparedDocument(6,
+        [
+            new(1, 210, 297, 210, 297), new(2, 420, 297, 420, 297), new(3, 420, 297, 420, 297),
+            new(4, 148, 210, 148, 210), new(5, 215.9, 355.6, 215.9, 355.6),
+            new(6, 182.399, 256.701, 182.399, 256.701)
+        ]);
+        var plan = PaperRouting.Plan(options, document, policy, shopJob: true);
+        Check(plan.Count == 10 && plan.Take(5).Select(segment => segment.Mode.Tray).SequenceEqual(routes.Select(route => route.Tray.Key)) &&
+            plan.Take(5).Select(segment => segment.Mode.Orientation).SequenceEqual([PaperOrientation.Portrait, PaperOrientation.Landscape,
+                PaperOrientation.Portrait, PaperOrientation.Portrait, PaperOrientation.Portrait]) &&
+            plan.SelectMany(segment => segment.Sheets).Select(sheet => sheet.Layout).SequenceEqual(
+                ["1, blank", "2, 3", "4, blank", "5, blank", "6, blank", "1, blank", "2, 3", "4, blank", "5, blank", "6, blank"]),
+            "Mixed stock uses five verified source IDs, collates each copy and closes duplex sheets at a size change");
+        var summary = LocalPrintCheck.PageSummary(document, options, plan, policy);
+        Check(summary.Contains("10 sheets · 8 blank duplex backs") && summary.Contains("Legal · Tray 4"), "Local preflight reports actual mixed stock and tray");
+        var standard = PaperRouting.Plan(options, document, policy with { MixedPdf = false }, shopJob: true);
+        Check(standard.All(segment => segment.Mode.WidthUm == 210000 && segment.Mode.Tray == routes[0].Tray.Key),
+            "Opt-in is required to use PDF dimensions for a website job");
+        var onePage = new PreparedDocument(6, [document.Pages[1]]);
+        var fixedSize = PaperRouting.Plan(options with { Range = "2" }, onePage, policy, shopJob: true);
+        Check(fixedSize.All(segment => segment.Mode.WidthUm == 210000 && segment.Mode.Tray == routes[0].Tray.Key),
+            "Only the selected pages participate in mixed-size detection");
+        var a3 = PaperRouting.Plan(options with { Mode = mode with { WidthUm = 297000, HeightUm = 420000 }, Range = "2" },
+            onePage, policy, shopJob: true);
+        Check(a3.All(segment => segment.Mode.Tray == routes[1].Tray.Key), "A3 selects the A3 tray independently of the Windows default");
+        var custom = PaperRouting.Plan(options with { Mode = mode with { WidthUm = 182400, HeightUm = 256700 }, Range = "2" },
+            onePage, policy);
+        Check(custom.All(segment => segment.Mode.Tray == routes[^1].Tray.Key), "Explicit custom dimensions select their mapped source");
+        MustThrow<PrintValidationException>(() => PaperRouting.Plan(options, document, policy with { Routes = routes[..^1] }));
+        MustThrow<PrintValidationException>(() => PaperRouting.Plan(options, document,
+            policy with { Routes = [.. routes[..^1], routes[^1] with { Tray = routes[0].Tray }] }));
+        MustThrow<PrintValidationException>(() => PaperRouting.Plan(options with { Mode = mode with { WidthUm = 105000, HeightUm = 148000 } },
+            document, policy, shopJob: true));
+        MustThrow<PrintValidationException>(() => PaperRouting.Plan(options with { Mode = mode with { Tray = "Manual" } }, document, policy));
+
+        var settingsFile = Path.Combine(folder, "paper-routes.json");
+        var settings = StationSettings.Empty();
+        settings.PaperRouting.Add("Physical", policy);
+        settings.Save(settingsFile);
+        var saved = StationSettings.Read(settingsFile).PaperRouting["Physical"];
+        Check(saved.MixedPdf && saved.Routes.SequenceEqual(routes), "Mixed-size mappings persist across station restart");
+        File.WriteAllText(settingsFile, """{"Maintenance":[]}""");
+        Check(StationSettings.Read(settingsFile).PaperRouting.Count == 0, "Existing station settings use default routing");
+
+        var driverSettings = new byte[240];
+        BinaryPrimitives.WriteUInt16LittleEndian(driverSettings.AsSpan(68), 220);
+        driverSettings[^1] = 123;
+        NativePrint.SetNativeTray(driverSettings, 256);
+        NativePrint.CheckNativeTray(driverSettings, 256);
+        Check(driverSettings[^1] == 123, "Applying a native bin preserves private driver data");
+        MustThrow<PrintValidationException>(() => NativePrint.CheckNativeTray(driverSettings, 257));
+        driverSettings[73] = 0;
+        MustThrow<PrintValidationException>(() => NativePrint.CheckNativeTray(driverSettings, 256));
+    }
+
     private static async Task CheckRenderers(string folder, PrintMode mode)
     {
         var testYear = DateTimeOffset.UtcNow.Year;
@@ -395,23 +460,16 @@ internal static class SelfTest
             sample.Save(jpg, ImageFormat.Jpeg);
         }
         var pdf = Path.Combine(folder, "sample.pdf");
-        var contents = "%PDF-1.4\n";
-        var offsets = new List<int> { 0 };
-        var pdfObjects = new[] { "<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        WritePdf(pdf, ["<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
             "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 600] /Resources << >> /Contents 4 0 R >>",
-            "<< /Length 20 >>\nstream\n0 0 100 100 re f\n   \nendstream" };
-        foreach (var value in pdfObjects)
-        {
-            offsets.Add(contents.Length);
-            contents += $"{offsets.Count - 1} 0 obj\n{value}\nendobj\n";
-        }
-        var xref = contents.Length;
-        contents += $"xref\n0 {offsets.Count}\n0000000000 65535 f \n" +
-            string.Concat(offsets.Skip(1).Select(value => $"{value:D10} 00000 n \n")) +
-            $"trailer\n<< /Size {offsets.Count} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n";
-        File.WriteAllText(pdf, contents, Encoding.ASCII);
+            "<< /Length 20 >>\nstream\n0 0 100 100 re f\n   \nendstream"]);
+        var mixedPdf = Path.Combine(folder, "mixed.pdf");
+        WritePdf(mixedPdf, ["<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << >> /Contents 5 0 R >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 842 1191] /CropBox [20 20 600 800] /Rotate 90 /Resources << >> /Contents 5 0 R >>",
+            "<< /Length 20 >>\nstream\n0 0 100 100 re f\n   \nendstream"]);
 
-        var engine = new PrintEngine(new Ledger(folder), folder, StationSettings.Empty, () => {});
+        using var engine = new PrintEngine(new Ledger(folder), folder, StationSettings.Empty, () => {});
         foreach (var document in new[] { text, png, jpg, pdf })
         {
             var before = Stopwatch.GetTimestamp();
@@ -421,6 +479,27 @@ internal static class SelfTest
                 result.Approval.Sha256 == Convert.ToHexStringLower(SHA256.HashData(File.ReadAllBytes(document))),
                 $"Local check with no printer: {Path.GetExtension(document)}");
         }
+        var mixed = await engine.InspectLocal(mixedPdf, new PrintOptions(mode, 1, "")).ConfigureAwait(false);
+        var a3 = mixed.Document.Pages[1];
+        Check(mixed.Document.Pages.Select(PaperDimensions.FromPdf).SequenceEqual([new(210000, 297000), new(297000, 420000)]) &&
+            a3.StockWidthMm > a3.StockHeightMm && a3.WidthMm < a3.StockWidthMm,
+            $"Real PDF selects stock from the rotated MediaBox while rendering the CropBox ({a3})");
+    }
+
+    private static void WritePdf(string path, string[] pdfObjects)
+    {
+        var contents = "%PDF-1.4\n";
+        var offsets = new List<int> { 0 };
+        foreach (var value in pdfObjects)
+        {
+            offsets.Add(contents.Length);
+            contents += $"{offsets.Count - 1} 0 obj\n{value}\nendobj\n";
+        }
+        var xref = contents.Length;
+        contents += $"xref\n0 {offsets.Count}\n0000000000 65535 f \n" +
+            string.Concat(offsets.Skip(1).Select(value => $"{value:D10} 00000 n \n")) +
+            $"trailer\n<< /Size {offsets.Count} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n";
+        File.WriteAllText(path, contents, Encoding.ASCII);
     }
 
     private static async Task CheckPairing(string directory)

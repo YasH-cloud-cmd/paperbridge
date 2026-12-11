@@ -27,7 +27,7 @@ internal sealed record PrintMode(int WidthUm, int HeightUm, PaperOrientation Ori
 
 internal sealed record PrintOptions(PrintMode Mode, int Copies, string Range, string ColourRanges = "", string DuplexRanges = "")
 {
-    public IReadOnlyList<Sheet> Plan(int pageCount)
+    public IReadOnlyList<Sheet> Plan(int pageCount, IReadOnlyDictionary<int, PrintMode>? pageModes = null)
     {
         Mode.Validate();
         if (Copies is < 1 or > 99 || pageCount is < 1 or > 500)
@@ -38,7 +38,8 @@ internal sealed record PrintOptions(PrintMode Mode, int Copies, string Range, st
         var binding = Mode.Binding == Binding.Simplex ? Binding.LongEdge : Mode.Binding;
         return SheetPlan.Build(pageCount, selected.Select(number => new Page(number,
             colour.Count == 0 ? Mode.Ink : colour.Contains(number) ? Ink.Colour : Ink.Mono,
-            duplex.Count == 0 ? Mode.Binding : duplex.Contains(number) ? binding : Binding.Simplex)).ToArray(), Copies,
+            duplex.Count == 0 ? Mode.Binding : duplex.Contains(number) ? binding : Binding.Simplex,
+            pageModes?.GetValueOrDefault(number))).ToArray(), Copies,
             splitRuns: colour.Count != 0 || duplex.Count != 0);
     }
 }
@@ -78,7 +79,7 @@ internal static class Segments
         var current = original;
         foreach (var sheet in plan)
         {
-            var mode = original with { Ink = sheet.Front.Ink, Binding = sheet.Front.Binding };
+            var mode = (sheet.Front.MediaMode ?? original) with { Ink = sheet.Front.Ink, Binding = sheet.Front.Binding };
             if (group.Count != 0 && (mode != current || sheet.Copy != group[0].Copy || sheet.Run != group[0].Run))
             {
                 result.Add(new PrintSegment(current, group));
