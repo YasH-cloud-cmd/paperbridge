@@ -17,7 +17,7 @@ The Lovable integration is staged. The live deployment needs the signer endpoint
 
 ## Set up for shop operation
 
-Download the Windows x64 installer from the [latest GitHub release](https://github.com/YasH-cloud-cmd/paperbridge/releases/latest).
+Download `PaperBridge-Setup.exe` for Windows x64 from [GitHub Releases](https://github.com/YasH-cloud-cmd/paperbridge/releases).
 
 Run `PaperBridge-Setup.exe` once under the designated Windows counter account. Setup installs the self-contained app to `%LOCALAPPDATA%\Programs\PaperPrint Bridge` and creates the **PaperBridge** Desktop shortcut. Select the sign-in checkbox to register the installed path for silent background startup. Closing the window leaves Bridge in the notification area. Exit Bridge from the notification area before installing an upgrade. Installation preserves the data directory, pairing, printer settings and SQLite records.
 
