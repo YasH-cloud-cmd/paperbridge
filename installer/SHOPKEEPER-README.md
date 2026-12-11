@@ -39,7 +39,7 @@ Read the [frame, grant and file-ticket contract](../PROTOCOL.md) for exact field
 
 ## Supported local workflow and troubleshooting
 
-- Authorized documents are limited to 100 MiB and 500 pages. PDF, JPEG, PNG and TXT were exercised in the packaged self-test. Office formats use LibreOffice, and WebP, HEIC and HEIF depend on the installed Windows codecs. The maximum document page count is 500. The driver must support the selected form, tray and options.
+- Authorized documents are limited to 100 MiB and 500 pages. PDF, JPEG, PNG and TXT were exercised in the packaged self-test. Ask the sender for a PDF when the source is an Office document. WebP, HEIC and HEIF depend on the installed Windows codecs. Dashboard TXT requires UTF-8. The driver must support the selected form, tray and options.
 - **No printer shown** means Bridge could not find a physical Windows queue. Add or check the device in Windows **Printers & scanners**, then refresh. Virtual queues are hidden.
 - **Printer cannot print these settings** means the selected driver could not validate them. Confirm loaded stock, form, duplex support and tray.
 - **Dashboard disconnected** means the browser cannot authenticate or reach the local listener. Check the tray app, exact website origin, approved local-network access, desktop signer and backend key ID. Bridge listens on Windows loopback port 17171.

@@ -469,6 +469,11 @@ public partial class MainWindow
             StationStartup.Set(enable);
             Notice.Text = enable ? "Windows will launch Bridge into the notification area at sign-in." : "Automatic launch at sign-in is off.";
         }
+        catch (InvalidOperationException error)
+        {
+            StartWithWindows.IsChecked = false;
+            Notice.Text = error.Message;
+        }
         catch (Exception error) when (error is SecurityException or UnauthorizedAccessException or IOException)
         {
             StartWithWindows.IsChecked = !enable;

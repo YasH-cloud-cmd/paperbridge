@@ -139,7 +139,7 @@ internal static class ShopProtocol
         var payload = new { installationId = pairing.InstallationId, shopId = job.Shop, attemptId = job.Id, state = job.State,
             revision = job.Revision, observedAt = job.Time,
             failureCode = job.State == "FailedBeforeSubmit"
-                ? new[] { "PAGE_COUNT_MISMATCH", "PAPER_SIZE_SUBSTITUTED", "MEDIA_MISMATCH", "UNSUPPORTED_PRINT_COMBINATION" }
+                ? new[] { "PAGE_COUNT_MISMATCH", "PAPER_SIZE_SUBSTITUTED", "MEDIA_MISMATCH", "UNSUPPORTED_PRINT_COMBINATION", "INVALID_TEXT_ENCODING" }
                     .FirstOrDefault(code => job.Evidence.StartsWith(code + ":", StringComparison.Ordinal))
                 : null,
             segments = engine.Evidence(job.Id).Take(50).Select(segment => new {

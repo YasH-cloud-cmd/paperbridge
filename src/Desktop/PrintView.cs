@@ -18,6 +18,7 @@ public partial class MainWindow
     private bool printFormReady;
     private Task<string>? spoolerInspection;
     private IReadOnlyList<PrintJob> latestJobs = [];
+    private IReadOnlyList<PrintJob> unresolvedJobs = [];
     private bool refreshingFilters;
     private CheckedPrint? checkedPrint;
     private bool checkingPrint;
@@ -316,7 +317,11 @@ public partial class MainWindow
         foreach (var file in files)
         {
             if (uploads.Count == 24) { Notice.Text = "Remove a file to add more than 24."; break; }
-            if (DocumentPreparation.LocalFormatIssue(file) is { } issue) { Notice.Text = $"{Path.GetFileName(file)}: {issue}"; continue; }
+            if (DocumentPreparation.FormatIssue(Path.GetExtension(file)) is { } issue)
+            {
+                Notice.Text = $"{Path.GetFileName(file)}: {issue.Detail}";
+                continue;
+            }
             var upload = uploads.FirstOrDefault(item => string.Equals(item.Path, file, StringComparison.OrdinalIgnoreCase));
             if (upload is null) { upload = new(file); uploads.Add(upload); }
             first ??= upload;
@@ -386,30 +391,33 @@ public partial class MainWindow
         try
         {
             var jobs = ledger.Documents();
+            var interrupted = ledger.UnresolvedDocuments();
             var counts = ledger.DocumentCounts();
             OperationalCounts.Text = $"{counts.GetValueOrDefault("Accepted")} queued   ·   {counts.GetValueOrDefault("Preparing")} preparing   ·   " +
                 $"{counts.GetValueOrDefault("Submitting")} submitting to Windows\n{counts.GetValueOrDefault("SentToWindows")} accepted by Windows   ·   " +
                 $"{counts.GetValueOrDefault("NeedsReview")} need review   ·   {counts.GetValueOrDefault("Confirmed")} confirmed";
             latestJobs = jobs;
+            unresolvedJobs = interrupted;
             UpdateStationCondition();
             var previousRecovery = (RecoveryJobs.SelectedItem as PrintJob)?.Id;
-            var interrupted = jobs.Where(job => job.State == "NeedsReview").ToArray();
             RecoveryJobs.ItemsSource = interrupted;
             RecoveryJobs.SelectedItem = interrupted.FirstOrDefault(job => job.Id == previousRecovery) ?? interrupted.FirstOrDefault();
-            RecoveryJobActions.Visibility = interrupted.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
-            RecoveryJobs.Visibility = interrupted.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
-            RecoveryEmpty.Text = interrupted.Length == 0 ? "No print jobs currently need an output decision." : $"{interrupted.Length} recent jobs need an output decision.";
+            RecoveryJobActions.Visibility = interrupted.Count == 0 ? Visibility.Collapsed : Visibility.Visible;
+            RecoveryJobs.Visibility = interrupted.Count == 0 ? Visibility.Collapsed : Visibility.Visible;
+            RecoveryEmpty.Text = interrupted.Count == 0 ? "No print jobs currently need an output decision." :
+                interrupted.Count == 1 ? "One job needs an output decision." : $"{interrupted.Count} jobs need an output decision.";
             refreshingFilters = true;
             try
             {
                 var printer = QueuePrinterFilter.SelectedItem as string;
-                QueuePrinterFilter.ItemsSource = new[] { "All printers" }.Concat(jobs.Select(job => job.Queue).Distinct()).ToArray();
+                QueuePrinterFilter.ItemsSource = new[] { "All printers" }
+                    .Concat(jobs.Concat(interrupted).Select(job => job.Queue).Distinct()).ToArray();
                 QueuePrinterFilter.SelectedItem = printer;
                 if (QueuePrinterFilter.SelectedIndex < 0) QueuePrinterFilter.SelectedIndex = 0;
             }
             finally { refreshingFilters = false; }
             ApplyQueueFilter();
-            DocumentJobs.SelectedItem = jobs.FirstOrDefault(job => job.Id == prior);
+            DocumentJobs.SelectedItem = DocumentJobs.Items.OfType<PrintJob>().FirstOrDefault(job => job.Id == prior);
             UpdatePrintSetup();
         }
         catch (Exception error) when (error is System.IO.IOException or Microsoft.Data.Sqlite.SqliteException)
@@ -427,7 +435,8 @@ public partial class MainWindow
 
     private void ApplyQueueFilter()
     {
-        var result = latestJobs.Where(job =>
+        var source = QueueStateFilter.SelectedItem as string == "NeedsReview" ? unresolvedJobs : latestJobs;
+        var result = source.Where(job =>
             (QueueStateFilter.SelectedIndex <= 0 || job.State == QueueStateFilter.SelectedItem as string) &&
             (QueuePrinterFilter.SelectedIndex <= 0 || job.Queue == QueuePrinterFilter.SelectedItem as string)).ToArray();
         DocumentJobs.ItemsSource = result;

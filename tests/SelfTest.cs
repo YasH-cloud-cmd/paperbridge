@@ -33,7 +33,7 @@ internal static class SelfTest
             VerifyUi(args);
             RunChecks().GetAwaiter().GetResult();
             File.WriteAllLines(path, new[] {
-                "PASS: Local file inspection and preview, physical-only printer candidate ranking, WPF navigation, PDF/JPEG/PNG/TXT preparation, mixed PDF stock and tray planning, named-form and source substitution checks, print recovery ledger, Windows queue discovery and signed local WebSocket sessions."
+                "PASS: Local file inspection and preview, portable startup guard, recovery beyond recent history, UTF-8 and local UTF-16 pagination, PDF/JPEG/PNG/TXT preparation, Office rejection before download or print admission, mixed PDF stock planning, Windows validation and signed local WebSocket sessions."
             }.Concat(measurements));
             return 0;
         }
@@ -52,6 +52,9 @@ internal static class SelfTest
             BridgeSetup.WriteShortcut(folder.FullName, Environment.ProcessPath!);
             var shortcut = Path.Combine(folder.FullName, "PaperBridge.lnk");
             Check(File.Exists(shortcut) && new FileInfo(shortcut).Length > 0, "Create the installed app's Desktop shortcut");
+            var registration = StationStartup.Registration;
+            MustThrow<InvalidOperationException>(() => StationStartup.Set(true, Path.Combine(folder.FullName, "missing.exe")));
+            Check(StationStartup.Registration == registration, "Portable startup cannot register a missing installation");
             using var station = new StationHost(folder.FullName, System.Windows.Threading.Dispatcher.CurrentDispatcher);
             Check(Application.Current.MainWindow is null && station.Engine is not null, "Engine can initialize without constructing a window");
             var status = new StatusWindow(station, () => {});
@@ -122,8 +125,41 @@ internal static class SelfTest
                 encoder.Save(stream);
             }
             window.Close();
+            VerifyOldRecoveryJob(station);
         }
         finally { folder.Delete(recursive: true); }
+    }
+
+    private static void VerifyOldRecoveryJob(StationHost station)
+    {
+        var ledger = station.Ledger!;
+        var queue = new WindowsQueue("Held printer fixture", "Test", "USB001", "Fixture", "Fixture", DateTimeOffset.UtcNow);
+        var settings = StationSettings.Empty();
+        var original = ledger.AcceptDocument(Guid.NewGuid(), "", queue.Name, "fixture",
+            destination: PrinterDestination.Resolve(queue, settings)).Job;
+        var held = ledger.UpdateDocument(original, "NeedsReview", "Fixture output could not be confirmed.");
+        for (var index = 0; index < 150; index++)
+        {
+            var recent = ledger.AcceptDocument(Guid.NewGuid(), "", "Independent printer fixture", "fixture").Job;
+            ledger.UpdateDocument(recent, "Confirmed", "Fixture completed.");
+        }
+        Check(ledger.Documents().Count == 150 && ledger.Documents().All(job => job.Id != held.Id) &&
+            ledger.HasDestinationHold(queue, settings, [queue]), "Older unresolved job falls outside history and still holds its printer");
+        var window = new MainWindow(station);
+        try
+        {
+            window.ShowPage(3);
+            Check(window.RecoveryJobs.Items.OfType<PrintJob>().Any(job => job.Id == held.Id),
+                "Recovery displays an unresolved job beyond the history limit");
+            window.ShowPage(6);
+            window.QueueStateFilter.SelectedItem = "NeedsReview";
+            Check(window.DocumentJobs.Items.OfType<PrintJob>().Any(job => job.Id == held.Id),
+                "The NeedsReview queue filter also displays old unresolved jobs");
+            ledger.UpdateDocument(held, "OperatorClosed", "Fixture reconciled.");
+            Check(ledger.UnresolvedDocuments().All(job => job.Id != held.Id) &&
+                !ledger.HasDestinationHold(queue, settings, [queue]), "Reconciling the old job releases the original hold");
+        }
+        finally { window.Close(); }
     }
 
     private static async Task RunChecks()
@@ -161,10 +197,22 @@ internal static class SelfTest
         MustThrow<InvalidOperationException>(() => SheetPlan.Build(2, [new(1, Ink.Mono, Binding.LongEdge), new(2, Ink.Colour, Binding.LongEdge)], 1));
         MustThrow<ArgumentException>(() => SheetPlan.Build(5, pages.Reverse().ToArray(), 1));
         Check(DocumentPreparation.PaperPrintTextLines(Encoding.UTF8.GetBytes(
-            string.Join("\r\n", Enumerable.Repeat("a", 54)) + "\r\n" + new string('x', 91))).Count == 56,
+            string.Join("\r\n", Enumerable.Repeat("a", 54)) + "\r\n" + new string('x', 91)), requireUtf8: true).Count == 56,
             "PaperPrint TXT parity at 90 columns and 55 lines");
         Check(DocumentPreparation.PaperPrintTextLines(Encoding.UTF8.GetBytes("one\n")).Count == 2,
             "PaperPrint counts an empty final logical line");
+        var line = new string('é', 90);
+        foreach (var encoding in new[] { Encoding.Unicode, Encoding.BigEndianUnicode })
+        {
+            byte[] text = [.. encoding.GetPreamble(), .. encoding.GetBytes(line)];
+            Check(DocumentPreparation.PaperPrintTextLines(text).SequenceEqual([line]), "UTF-16 BOM keeps a 90-column local line intact");
+            MustThrow<PrintValidationException>(() => DocumentPreparation.PaperPrintTextLines(text, requireUtf8: true));
+        }
+        Check(DocumentPreparation.PaperPrintTextLines([.. Encoding.UTF8.GetPreamble(), .. Encoding.UTF8.GetBytes(line)], requireUtf8: true)
+            .SequenceEqual([line]), "UTF-8 with BOM preserves the dashboard text layout");
+        MustThrow<PrintValidationException>(() => DocumentPreparation.PaperPrintTextLines([0xff, 0xfe, 0x00, 0x00, 0x41, 0, 0, 0]));
+        MustThrow<PrintValidationException>(() => DocumentPreparation.PaperPrintTextLines([0xc3, 0x28], requireUtf8: true));
+        MustThrow<PrintValidationException>(() => DocumentPreparation.PaperPrintTextLines([0x41, 0x00, 0x42, 0x00]));
         var mixedMode = new PrintMode(210000, 297000, PaperOrientation.Portrait, Ink.Mono, Binding.LongEdge, PageScale.Fit);
         var mixed = Segments.Group(mixedMode, new PrintOptions(mixedMode, 2, "6,1-4,,", "2,3,6").Plan(6));
         Check(mixed.Select(segment => string.Join(";", segment.Sheets.Select(sheet => sheet.Layout))).SequenceEqual(
@@ -483,6 +531,16 @@ internal static class SelfTest
             "<< /Length 20 >>\nstream\n0 0 100 100 re f\n   \nendstream"]);
 
         using var engine = new PrintEngine(new Ledger(folder), folder, StationSettings.Empty, () => {});
+        var unicode = Path.Combine(folder, "local-utf16.txt");
+        File.WriteAllText(unicode, string.Join("\r\n", Enumerable.Repeat(new string('é', 90), 55)), Encoding.Unicode);
+        var unicodePreview = await engine.InspectLocal(unicode, new PrintOptions(mode, 1, "")).ConfigureAwait(false);
+        Check(unicodePreview.Approval.PageCount == 1, "The packaged worker paginates a 55-line UTF-16 local file as one page");
+        try
+        {
+            await engine.InspectLocal(Path.Combine(folder, "customer.ODT"), new PrintOptions(mode, 1, "")).ConfigureAwait(false);
+            throw new InvalidOperationException("Office files must be rejected even when LibreOffice is installed.");
+        }
+        catch (PrintValidationException error) when (error.Code == "OFFICE_PDF_REQUIRED") { }
         foreach (var document in new[] { text, png, jpg, pdf })
         {
             var before = Stopwatch.GetTimestamp();
@@ -540,7 +598,8 @@ internal static class SelfTest
             var signing = new SigningCredentials(new ECDsaSecurityKey(key) { KeyId = "self-test" }, SecurityAlgorithms.EcdsaSha256);
             var handler = new JsonWebTokenHandler { SetDefaultTimesOnTokenCreation = false };
             var browserChallenge = Base64UrlEncoder.Encode(RandomNumberGenerator.GetBytes(32));
-            string Grant(string kind, string challenge, Guid boundShop, string origin = Loopback.Origin, Guid? preparationId = null)
+            string Grant(string kind, string challenge, Guid boundShop, string origin = Loopback.Origin, Guid? preparationId = null,
+                string extension = ".pdf")
             {
                 var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
                 var claims = new Dictionary<string, object>
@@ -562,9 +621,9 @@ internal static class SelfTest
                     if (kind == "cancelPrint") return handler.CreateToken(JsonSerializer.Serialize(claims), signing);
                     claims["orderId"] = Guid.NewGuid();
                     claims["printerId"] = "fixture-unavailable";
-                    claims["prepareUntil"] = now + 120;
-                    claims["file"] = new { originUrl = $"{Loopback.Origin}/api/public/print-file/{new string('a', 64)}.pdf",
-                        extension = ".pdf", pageCount = 1, length = 1, sha256 = new string('b', 64) };
+                    claims[kind == "prepare" ? "prepareUntil" : "startBy"] = now + 120;
+                    claims["file"] = new { originUrl = $"{Loopback.Origin}/api/public/print-file/{new string('a', 64)}{extension}",
+                        extension, pageCount = 1, length = 1, sha256 = new string('b', 64) };
                     claims["options"] = new { mode = new { widthUm = 210000, heightUm = 297000, orientation = "portrait",
                         ink = "mono", binding = "simplex", scale = "fit" }, copies = 1, range = "" };
                 }
@@ -628,6 +687,10 @@ internal static class SelfTest
             using var health = await Receive().ConfigureAwait(false);
             Check(health.RootElement.GetProperty("type").GetString() == "bridge.health" &&
                 health.RootElement.GetProperty("body").GetProperty("local").GetBoolean(), "V1 health envelope");
+            var formats = health.RootElement.GetProperty("body").GetProperty("documentExtensions")
+                .EnumerateArray().Select(value => value.GetString()).ToArray();
+            Check(formats.Contains(".pdf") && !formats.Contains(".docx") && !formats.Contains(".rtf") && !formats.Contains(".odt"),
+                "V1 health advertises only active renderers");
             var receiptId = Guid.NewGuid();
             new Ledger(directory).AcceptDocument(receiptId, shop.ToString(), "Fixture queue", "fixture");
             await Send("jobs.get", new { attemptId = receiptId }).ConfigureAwait(false);
@@ -654,6 +717,15 @@ internal static class SelfTest
             using var wrongGrant = await Receive().ConfigureAwait(false);
             Check(wrongGrant.RootElement.GetProperty("body").GetProperty("code").GetString() == "AUTH_REQUIRED",
                 "A signed preparation grant cannot enter the print path");
+            foreach (var (type, kind, extension) in new[] { ("jobs.prepare", "prepare", ".rtf"), ("jobs.submit", "print", ".docx") })
+            {
+                var officeId = Guid.NewGuid();
+                await Send(type, new { grant = Grant(kind, challenge, shop, preparationId: officeId, extension: extension) }).ConfigureAwait(false);
+                using var denied = await Receive().ConfigureAwait(false);
+                Check(denied.RootElement.GetProperty("body").GetProperty("code").GetString() == "OFFICE_PDF_REQUIRED" &&
+                    webEngine.Find(officeId) is null && !preparing.Task.IsCompleted,
+                    "Signed Office requests stop before preparation or durable admission");
+            }
             var pendingId = Guid.NewGuid();
             await Send("jobs.prepare", new { grant = Grant("prepare", challenge, shop, preparationId: pendingId) }).ConfigureAwait(false);
             try

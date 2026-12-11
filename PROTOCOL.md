@@ -54,6 +54,8 @@ Use `portrait` or `landscape`, `mono` or `colour`, `simplex`, `longEdge` or `sho
 
 The signed paper dimensions apply to all selected pages in the document. With no signed tray, the selected Windows queue handles paper source selection. Local desktop tray mappings and mixed PDF settings apply only to files printed from Bridge's desktop window.
 
+Use the `documentExtensions` from `bridge.health` for renderer availability. Office files return `OFFICE_PDF_REQUIRED` before download and print admission. Request a PDF and use the normal approval workflow with its actual page count and digest. Dashboard TXT must be valid UTF-8 with an optional UTF-8 byte-order mark. Unsupported text encodings return `INVALID_TEXT_ENCODING` during preparation or in the signed failure receipt before Windows submission.
+
 For cancellation use `kind=cancelPrint` with common fields and `attemptId` only. A cancellation can stop additional work, but it cannot prove that any already-spooled sheets were recalled.
 
 For pre-approval preparation use `kind=prepare` with the same fields as a print grant, replacing `startBy` with `prepareUntil` (absolute Unix seconds, at most five minutes ahead). Use the same attempt ID and immutable intent for the eventual print grant. Preparation verifies the authorized file and settings and can return `Prepared`, `Busy`, `Unavailable` or `PageCountMismatch`. It cannot write a print attempt or call StartDoc. The bounded in-memory cache holds encrypted rendered pages and is lost on restart. A missing, expired or oversized cache entry follows normal signed print preparation. Native settings are validated again on release.

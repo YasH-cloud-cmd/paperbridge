@@ -66,9 +66,9 @@ internal static class StationStartup
 
     internal static void Set(bool enable, string? executable = null)
     {
-        if (enable && executable is null)
+        if (enable)
         {
-            executable = BridgeSetup.InstalledExecutable;
+            executable ??= BridgeSetup.InstalledExecutable;
             if (!File.Exists(executable))
                 throw new InvalidOperationException("Install PaperBridge before enabling Windows sign-in startup.");
         }

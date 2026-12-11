@@ -153,10 +153,14 @@ internal sealed partial class Ledger
         return command.ExecuteScalar() is not null;
     }
 
-    public List<PrintJob> Documents()
+    public List<PrintJob> Documents() => ReadDocuments(" ORDER BY j.utc DESC LIMIT 150");
+
+    public List<PrintJob> UnresolvedDocuments() => ReadDocuments(" WHERE j.state='NeedsReview' ORDER BY j.utc DESC");
+
+    private List<PrintJob> ReadDocuments(string filter)
     {
         using var connection = Open();
-        using var command = Command(connection, null, SelectDocuments + " ORDER BY j.utc DESC LIMIT 150");
+        using var command = Command(connection, null, SelectDocuments + filter);
         using var reader = command.ExecuteReader();
         var jobs = new List<PrintJob>();
         while (reader.Read()) jobs.Add(ReadJob(reader));

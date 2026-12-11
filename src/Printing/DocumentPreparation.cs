@@ -5,13 +5,11 @@ using System.Drawing;
 using System.Drawing.Imaging;
 using System.Drawing.Text;
 using System.IO;
-using System.IO.Compression;
 using System.Linq;
 using System.Text;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
-using System.Xml;
 using Windows.Data.Pdf;
 using Windows.Storage;
 using Windows.Storage.Streams;
@@ -26,32 +24,38 @@ internal static class DocumentPreparation
     internal const long MaxInputBytes = 100L * 1024 * 1024;
     private const long MaxOutputBytes = 768L * 1024 * 1024;
     private static readonly string[] images = [".jpg", ".jpeg", ".png", ".webp", ".heic", ".heif", ".bmp", ".gif", ".tif", ".tiff"];
-    private static readonly string[] office = [".docx", ".xlsx", ".pptx", ".odt", ".ods", ".odp", ".rtf"];
-    internal static string? OfficePath => new[] { Environment.SpecialFolder.ProgramFiles, Environment.SpecialFolder.ProgramFilesX86 }
-        .Select(folder => Path.Combine(Environment.GetFolderPath(folder), "LibreOffice", "program", "soffice.com"))
-        .FirstOrDefault(File.Exists);
+    private static readonly string[] office = [".doc", ".docx", ".docm", ".xls", ".xlsx", ".xlsm", ".ppt", ".pptx", ".pptm",
+        ".odt", ".ods", ".odp", ".rtf"];
+    private static readonly Encoding utf8 = new UTF8Encoding(encoderShouldEmitUTF8Identifier: true, throwOnInvalidBytes: true);
+    private static readonly Encoding utf16Le = new System.Text.UnicodeEncoding(bigEndian: false, byteOrderMark: true, throwOnInvalidBytes: true);
+    private static readonly Encoding utf16Be = new System.Text.UnicodeEncoding(bigEndian: true, byteOrderMark: true, throwOnInvalidBytes: true);
 
-    internal static string[] AcceptedExtensions => new[] { ".pdf", ".txt" }.Concat(images)
-        .Concat(OfficePath is null ? [] : office).ToArray();
+    internal static IReadOnlyList<string> AcceptedExtensions { get; } = Array.AsReadOnly<string>([".pdf", ".txt", .. images]);
 
-    internal static string? LocalFormatIssue(string path)
+    internal static (string Code, string Detail)? FormatIssue(string extension)
     {
-        var extension = Path.GetExtension(path);
         if (AcceptedExtensions.Contains(extension, StringComparer.OrdinalIgnoreCase)) return null;
-        return office.Contains(extension, StringComparer.OrdinalIgnoreCase)
-            ? "Install LibreOffice or export this Office document to PDF."
-            : "This file type has no local renderer. Export it to PDF and add the PDF.";
+        if (office.Contains(extension, StringComparer.OrdinalIgnoreCase))
+            return ("OFFICE_PDF_REQUIRED", "Export this Office document to PDF before printing it with PaperBridge.");
+        return ("UNSUPPORTED_DOCUMENT_FORMAT", "Export this file to PDF before printing it with PaperBridge.");
     }
 
-    public static async Task<PreparedDocument> RunWorker(string source, string work, PrintOptions options, CancellationToken token)
+    internal static void RequireSupportedFormat(string extension)
     {
+        if (FormatIssue(extension) is { } issue) throw new PrintValidationException(issue.Code, issue.Detail);
+    }
+
+    public static async Task<PreparedDocument> RunWorker(string source, string work, PrintOptions options, CancellationToken token,
+        bool requireUtf8 = false)
+    {
+        RequireSupportedFormat(Path.GetExtension(source));
         var exe = Environment.ProcessPath ?? throw new InvalidOperationException("Unknown Bridge executable path.");
         var start = new ProcessStartInfo(exe) { UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = work };
         start.ArgumentList.Add("--render-worker");
         start.ArgumentList.Add(work);
         start.Environment["TEMP"] = work;
         start.Environment["TMP"] = work;
-        File.WriteAllBytes(Path.Combine(work, "input.json"), JsonSerializer.SerializeToUtf8Bytes(new RenderInput(source, options)));
+        File.WriteAllBytes(Path.Combine(work, "input.json"), JsonSerializer.SerializeToUtf8Bytes(new RenderInput(source, options, requireUtf8)));
         using var process = Process.Start(start) ?? throw new InvalidOperationException("The document worker could not start.");
         try
         {
@@ -100,19 +104,15 @@ internal static class DocumentPreparation
                 ?? throw new ArgumentException("No document was provided.");
             request.Options.Mode.Validate();
             var source = Path.GetFullPath(request.Source);
+            var extension = Path.GetExtension(source).ToLowerInvariant();
+            RequireSupportedFormat(extension);
             if (!File.Exists(source) || new FileInfo(source).Length is <= 0 or > MaxInputBytes)
                 throw new ArgumentException("Select a non-empty file up to 100 MiB.");
-            var extension = Path.GetExtension(source).ToLowerInvariant();
-            if (office.Contains(extension))
-            {
-                source = await ConvertOffice(source, work).ConfigureAwait(false);
-                extension = ".pdf";
-            }
 
             var result = extension switch
             {
                 ".pdf" => await RenderPdf(source, work, request.Options).ConfigureAwait(false),
-                ".txt" => RenderText(source, work, request.Options),
+                ".txt" => RenderText(source, work, request.Options, request.RequireUtf8),
                 _ when images.Contains(extension) => await RenderImage(source, work, request.Options).ConfigureAwait(false),
                 _ => throw new ArgumentException("This file type has no enabled local document renderer."),
             };
@@ -218,7 +218,7 @@ internal static class DocumentPreparation
         return new PreparedDocument(count, pages);
     }
 
-    private static PreparedDocument RenderText(string path, string work, PrintOptions options)
+    private static PreparedDocument RenderText(string path, string work, PrintOptions options, bool requireUtf8)
     {
         const float dpi = 180;
         if (new FileInfo(path).Length > 3 * 1024 * 1024) throw new ArgumentException("Plain text input is limited to 3 MiB.");
@@ -238,7 +238,7 @@ internal static class DocumentPreparation
             (pageHeight / (float)linesPerPage - 1f) / referenceFont.GetHeight(measure)));
         using var font = new Font("Consolas", 10 * fontScale, FontStyle.Regular, GraphicsUnit.Point);
         var lineHeight = (int)Math.Ceiling(font.GetHeight(measure));
-        var lines = PaperPrintTextLines(File.ReadAllBytes(path));
+        var lines = PaperPrintTextLines(File.ReadAllBytes(path), requireUtf8);
         var count = Math.Max(1, (lines.Count + linesPerPage - 1) / linesPerPage);
         options.Plan(count);
         var pages = new List<PreparedPage>();
@@ -262,10 +262,9 @@ internal static class DocumentPreparation
         return new PreparedDocument(count, pages);
     }
 
-    internal static IReadOnlyList<string> PaperPrintTextLines(byte[] bytes)
+    internal static IReadOnlyList<string> PaperPrintTextLines(ReadOnlySpan<byte> bytes, bool requireUtf8 = false)
     {
-        var text = Encoding.UTF8.GetString(bytes);
-        if (text.StartsWith('\uFEFF')) text = text[1..];
+        var text = DecodeText(bytes, requireUtf8);
         var lines = new List<string>();
         foreach (var raw in text.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n'))
         {
@@ -276,51 +275,29 @@ internal static class DocumentPreparation
         return lines;
     }
 
-    private static async Task<string> ConvertOffice(string source, string work)
+    private static string DecodeText(ReadOnlySpan<byte> bytes, bool requireUtf8)
     {
-        var office = OfficePath ?? throw new InvalidOperationException("Install LibreOffice to enable local Office document printing.");
-        ValidateOfficePackage(source);
-        var input = Path.Combine(work, "office-input" + Path.GetExtension(source));
-        File.Copy(source, input);
-        var start = new ProcessStartInfo(office) { UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = work };
-        start.ArgumentList.Add("-env:UserInstallation=" + new Uri(Path.Combine(work, "office-profile")).AbsoluteUri);
-        foreach (var flag in new[] { "--headless", "--nologo", "--nodefault", "--norestore", "--convert-to", "pdf", "--outdir", work, input })
-            start.ArgumentList.Add(flag);
-        using var process = Process.Start(start) ?? throw new InvalidOperationException("The Office renderer could not start.");
-        await process.WaitForExitAsync().ConfigureAwait(false);
-        var pdf = Path.Combine(work, "office-input.pdf");
-        if (process.ExitCode != 0 || !File.Exists(pdf) || new FileInfo(pdf).Length > MaxInputBytes)
-            throw new InvalidOperationException("LibreOffice could not produce a printable PDF.");
-        return pdf;
-    }
+        var guidance = requireUtf8 ? "Save the text file as UTF-8 for PaperPrint orders." :
+            "Save the text file as UTF-8 or UTF-16 with a byte-order mark.";
+        if (bytes.StartsWith((ReadOnlySpan<byte>)[0xff, 0xfe, 0x00, 0x00]) ||
+            bytes.StartsWith((ReadOnlySpan<byte>)[0x00, 0x00, 0xfe, 0xff]))
+            throw new PrintValidationException("INVALID_TEXT_ENCODING", guidance);
 
-    private static void ValidateOfficePackage(string source)
-    {
-        var ext = Path.GetExtension(source).ToLowerInvariant();
-        if (ext is not (".docx" or ".xlsx" or ".pptx" or ".odt" or ".ods" or ".odp")) return;
-        using var archive = ZipFile.OpenRead(source);
-        if (archive.Entries.Count > 1500 || archive.Entries.Sum(entry => entry.Length) > 200L * 1024 * 1024)
-            throw new ArgumentException("The Office package exceeds the local conversion limits.");
-        foreach (var entry in archive.Entries)
+        var encoding = bytes.StartsWith(utf16Le.Preamble) ? utf16Le :
+            bytes.StartsWith(utf16Be.Preamble) ? utf16Be : utf8;
+        if (requireUtf8 && encoding != utf8)
+            throw new PrintValidationException("INVALID_TEXT_ENCODING", guidance);
+        if (bytes.StartsWith(encoding.Preamble)) bytes = bytes[encoding.Preamble.Length..];
+        try
         {
-            var name = entry.FullName;
-            if (name.StartsWith('/') || name.Split('/', '\\').Contains("..") ||
-                name.Contains("vbaProject", StringComparison.OrdinalIgnoreCase) ||
-                name.Contains("/embeddings/", StringComparison.OrdinalIgnoreCase) ||
-                name.StartsWith("Scripts/", StringComparison.OrdinalIgnoreCase) || name.StartsWith("Basic/", StringComparison.OrdinalIgnoreCase))
-                throw new ArgumentException("Export this Office document to PDF before printing embedded or executable content.");
-            if (!name.EndsWith(".rels", StringComparison.OrdinalIgnoreCase)) continue;
-            using var contents = entry.Open();
-            using var xml = XmlReader.Create(contents, new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit, MaxCharactersInDocument = 524288 });
-            while (xml.Read())
-                if (xml.NodeType == XmlNodeType.Element && xml.LocalName == "Relationship" &&
-                    (string.Equals(xml.GetAttribute("TargetMode"), "External", StringComparison.OrdinalIgnoreCase) ||
-                        Uri.TryCreate(xml.GetAttribute("Target"), UriKind.Absolute, out var target) && !target.IsFile))
-                    throw new ArgumentException("Export this Office document to PDF before printing externally linked content.");
+            var text = encoding.GetString(bytes);
+            if (text.Contains('\0')) throw new PrintValidationException("INVALID_TEXT_ENCODING", guidance);
+            return text;
         }
+        catch (DecoderFallbackException) { throw new PrintValidationException("INVALID_TEXT_ENCODING", guidance); }
     }
 
     public static string PagePath(string folder, int number) => Path.Combine(folder, $"render-{number:D4}.png");
 
-    private sealed record RenderInput(string Source, PrintOptions Options);
+    private sealed record RenderInput(string Source, PrintOptions Options, bool RequireUtf8);
 }

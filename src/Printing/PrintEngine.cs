@@ -94,13 +94,14 @@ internal sealed class PrintEngine : IDisposable
 
     public PrintJob QueueLocal(string path, WindowsQueue queue, PrintOptions options, LocalPrintApproval approval)
     {
+        DocumentPreparation.RequireSupportedFormat(Path.GetExtension(path));
         var id = Guid.NewGuid();
         return Queue(id, "", queue, options, null, Path.GetFullPath(path), DateTimeOffset.UtcNow.AddMinutes(30), id.ToString(), "", approval);
     }
 
     internal async Task<LocalDocumentCheck> InspectLocal(string source, PrintOptions options)
     {
-        if (DocumentPreparation.LocalFormatIssue(source) is { } error) throw new InvalidOperationException(error);
+        DocumentPreparation.RequireSupportedFormat(Path.GetExtension(source));
         var stamp = LocalFileStamp.Read(source);
         var work = Path.Combine(workRoot, Guid.NewGuid().ToString("N"));
         try
@@ -162,6 +163,7 @@ internal sealed class PrintEngine : IDisposable
             if (existing.Shop != shop.ToString() || existing.Intent != intent) throw new InvalidOperationException("IDEMPOTENCY_CONFLICT");
             return existing;
         }
+        DocumentPreparation.RequireSupportedFormat(file.Extension);
         var lookup = Stopwatch.GetTimestamp();
         var route = Discover().SingleOrDefault(route => route.Id == printerId)
             ?? throw new InvalidOperationException("The requested Windows printer is unavailable.");
@@ -177,6 +179,7 @@ internal sealed class PrintEngine : IDisposable
         PrintOptions options, DateTimeOffset until, CancellationToken token)
     {
         ValidateFile(file);
+        DocumentPreparation.RequireSupportedFormat(file.Extension);
         _ = options.Plan(file.PageCount);
         var key = CacheKey(shop.ToString(), id, JobIntent(order, printerId, file, options), file);
         if (Paused || ledger.FindDocument(id) is not null) return "Unavailable";
@@ -201,7 +204,7 @@ internal sealed class PrintEngine : IDisposable
             CreatePrivateWorkspace(work);
             var path = Path.Combine(work, "document" + file.Extension);
             await Download(file, path, until, deadline.Token).ConfigureAwait(false);
-            var document = await DocumentPreparation.RunWorker(path, work, options, deadline.Token).ConfigureAwait(false);
+            var document = await DocumentPreparation.RunWorker(path, work, options, deadline.Token, requireUtf8: true).ConfigureAwait(false);
             if (document.PageCount != file.PageCount) return "PageCountMismatch";
             Preflight(route.Queue, options.PlanSegments(document.PageCount), document);
             if (!deadline.IsCancellationRequested && preparedCache.Store(key, until, document, work)) return "Prepared";
@@ -311,7 +314,7 @@ internal sealed class PrintEngine : IDisposable
             var renderStart = Stopwatch.GetTimestamp();
             if (document is null)
             {
-                document = await DocumentPreparation.RunWorker(source, work, options, token).ConfigureAwait(false);
+                document = await DocumentPreparation.RunWorker(source, work, options, token, requireUtf8: file is not null).ConfigureAwait(false);
                 BridgeTiming.Elapsed("render", renderStart);
             }
             if (file is not null && file.PageCount != document.PageCount)
@@ -510,16 +513,17 @@ internal sealed class PrintEngine : IDisposable
             !Loopback.IsPaperPrintOrigin(url.GetLeftPart(UriPartial.Authority)) || !url.IsDefaultPort || url.UserInfo.Length != 0 ||
             url.Query.Length != 0 || url.Fragment.Length != 0 ||
             !System.Text.RegularExpressions.Regex.IsMatch(url.AbsolutePath, @"\A/api/public/print-file/[a-f0-9]{64}\.[a-z0-9]{1,5}\z") ||
+            string.IsNullOrEmpty(file.Extension) || file.Extension[0] != '.' ||
             !url.AbsolutePath.EndsWith(file.Extension, StringComparison.Ordinal) ||
-            !DocumentPreparation.AcceptedExtensions.Contains(file.Extension, StringComparer.Ordinal) ||
             file.PageCount is < 1 or > 500 || file.Length is < 1 or > DocumentPreparation.MaxInputBytes ||
             !System.Text.RegularExpressions.Regex.IsMatch(file.Sha256, @"\A[a-f0-9]{64}\z"))
-            throw new InvalidOperationException("The signed file reference is invalid or the document format is unavailable.");
+            throw new InvalidOperationException("The signed file reference is invalid.");
     }
 
     private static async Task Download(AuthorizedFile file, string destination, DateTimeOffset startBy, CancellationToken cancellationToken)
     {
         ValidateFile(file);
+        DocumentPreparation.RequireSupportedFormat(file.Extension);
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         var remaining = startBy - DateTimeOffset.UtcNow;
         if (remaining <= TimeSpan.Zero) throw new InvalidOperationException("The print start authorization expired.");

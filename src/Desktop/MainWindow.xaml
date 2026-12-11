@@ -355,7 +355,7 @@
                                         </DataTemplate></ListBox.ItemTemplate>
                                     </ListBox>
                                     <Button x:Name="RemoveLocalButton" Click="RemoveLocalDocument" Content="Remove selected" Visibility="Collapsed" HorizontalAlignment="Left" Margin="0,5,0,0"/>
-                                    <TextBlock Text="PDF, images, TXT and Office files with a local converter. Up to 100 MiB per file." Style="{StaticResource Muted}" FontSize="12" Margin="0,6,0,0"/>
+                                    <TextBlock Text="PDF, images and TXT. Up to 100 MiB per file. Export Office documents to PDF first." Style="{StaticResource Muted}" FontSize="12" Margin="0,6,0,0"/>
                                 </StackPanel>
                             </Border>
                             <Border x:Name="PreviewCard" Style="{StaticResource Panel}" Padding="12" Visibility="Collapsed" Margin="0,10,0,0">
