@@ -1,0 +1,516 @@
+using System;
+using System.Collections.Generic;
+using System.Buffers.Binary;
+using System.IO;
+using System.Drawing;
+using System.Drawing.Imaging;
+using System.Diagnostics;
+using System.Linq;
+using System.Net.WebSockets;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
+using Microsoft.IdentityModel.JsonWebTokens;
+using Microsoft.IdentityModel.Tokens;
+using System.Windows;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+
+namespace PaperBridge;
+
+internal static class SelfTest
+{
+    private static readonly List<string> measurements = [];
+    public static int Run(string[] args)
+    {
+        var reportIndex = Array.IndexOf(args, "--self-test") + 1;
+        if (reportIndex >= args.Length) return 2;
+        var path = args[reportIndex];
+        try
+        {
+            VerifyUi(args);
+            RunChecks().GetAwaiter().GetResult();
+            File.WriteAllLines(path, new[] {
+                "PASS: Local file inspection and preview, physical-only printer candidate ranking, WPF navigation, PDF/JPEG/PNG/TXT preparation, website layout parity, named-form enforcement, print recovery ledger, Windows queue discovery and signed local WebSocket sessions."
+            }.Concat(measurements));
+            return 0;
+        }
+        catch (Exception error)
+        {
+            File.WriteAllText(path, error.ToString());
+            return 1;
+        }
+    }
+
+    private static void VerifyUi(string[] args)
+    {
+        var folder = Directory.CreateTempSubdirectory("paperbridge-ui-test-");
+        try
+        {
+            BridgeSetup.WriteShortcut(folder.FullName, Environment.ProcessPath!);
+            var shortcut = Path.Combine(folder.FullName, "PaperBridge.lnk");
+            Check(File.Exists(shortcut) && new FileInfo(shortcut).Length > 0, "Create the installed app's Desktop shortcut");
+            var window = new MainWindow(folder.FullName);
+            Check(window.Views.SelectedIndex == 5, "Local document workspace is the initial desktop screen");
+            Check(window.PrintQueuePicker.Items.Count == 0 && !window.SubmitLocalButton.IsEnabled,
+                "The local workspace starts without a printer or authorized print");
+            var surface = (FrameworkElement)window.Content;
+            var suite = Array.IndexOf(args, "--capture-suite");
+            if (suite >= 0 && suite + 1 < args.Length)
+            {
+                var output = args[suite + 1];
+                Directory.CreateDirectory(output);
+                CaptureSuite("empty");
+                window.AddPreviewFixtures();
+                CaptureSuite("fixture");
+
+                void CaptureSuite(string state)
+                {
+                    foreach (var (page, name) in new[] { (1, "printers"), (5, "print-settings"), (6, "live-queue"), (3, "recovery") })
+                    {
+                        window.ShowPage(page);
+                        foreach (var dpi in new[] { 96, 144 })
+                        {
+                            surface.Measure(new System.Windows.Size(850, 600));
+                            surface.Arrange(new System.Windows.Rect(0, 0, 850, 600));
+                            surface.UpdateLayout();
+                            var bitmap = new RenderTargetBitmap(850 * dpi / 96, 600 * dpi / 96, dpi, dpi, PixelFormats.Pbgra32);
+                            bitmap.Render(surface);
+                            var encoder = new PngBitmapEncoder();
+                            encoder.Frames.Add(BitmapFrame.Create(bitmap));
+                            using var file = File.Create(Path.Combine(output, $"{name}-{state}-{dpi * 100 / 96}.png"));
+                            encoder.Save(file);
+                        }
+                    }
+                }
+            }
+            window.CreateSampleForTest();
+            for (var index = 0; index < 7; index++)
+            {
+                window.ShowPage(index);
+                Check(window.Views.SelectedIndex == index, "WPF page selection");
+                surface.Measure(new System.Windows.Size(1130, 710));
+                surface.Arrange(new System.Windows.Rect(0, 0, 1130, 710));
+                surface.UpdateLayout();
+                if (index != 5) continue;
+                var screenshot = Array.IndexOf(args, "--capture-overview");
+                if (screenshot < 0 || screenshot + 1 >= args.Length) continue;
+                var bitmap = new RenderTargetBitmap(1130, 710, 96, 96, PixelFormats.Pbgra32);
+                bitmap.Render(surface);
+                var encoder = new PngBitmapEncoder();
+                encoder.Frames.Add(BitmapFrame.Create(bitmap));
+                using var stream = File.Create(args[screenshot + 1]);
+                encoder.Save(stream);
+            }
+            window.Close();
+        }
+        finally { folder.Delete(recursive: true); }
+    }
+
+    private static async Task RunChecks()
+    {
+        using (var signer = ECDsa.Create(ECCurve.NamedCurves.nistP256))
+        {
+            var config = new SignerConfiguration("fixture", signer.ExportSubjectPublicKeyInfoPem());
+            using var imported = config.OpenPublicKey();
+            Check(imported.ExportSubjectPublicKeyInfo().SequenceEqual(signer.ExportSubjectPublicKeyInfo()), "Installer public key");
+            MustThrow<InvalidOperationException>(() => (config with { PublicKeyPem = signer.ExportPkcs8PrivateKeyPem() }).OpenPublicKey());
+        }
+        Check(MainWindow.ListenerBackoff(1) == TimeSpan.FromSeconds(2) &&
+            MainWindow.ListenerBackoff(int.MaxValue) == TimeSpan.FromSeconds(60), "Fixed port retry remains bounded");
+        var pages = Enumerable.Range(1, 5).Select(i => new Page(i, Ink.Mono, i <= 3 ? Binding.LongEdge : Binding.Simplex)).ToArray();
+        var layout = SheetPlan.Build(5, pages, 2);
+        Check(layout.Select(sheet => sheet.Layout).SequenceEqual(["1, 2", "3, blank", "4", "5", "1, 2", "3, blank", "4", "5"]), "Duplex grouping and collation");
+        MustThrow<InvalidOperationException>(() => SheetPlan.Build(2, [new(1, Ink.Mono, Binding.LongEdge), new(2, Ink.Colour, Binding.LongEdge)], 1));
+        MustThrow<ArgumentException>(() => SheetPlan.Build(5, pages.Reverse().ToArray(), 1));
+        Check(DocumentPreparation.PaperPrintTextLines(Encoding.UTF8.GetBytes(
+            string.Join("\r\n", Enumerable.Repeat("a", 54)) + "\r\n" + new string('x', 91))).Count == 56,
+            "PaperPrint TXT parity at 90 columns and 55 lines");
+        Check(DocumentPreparation.PaperPrintTextLines(Encoding.UTF8.GetBytes("one\n")).Count == 2,
+            "PaperPrint counts an empty final logical line");
+        var mixedMode = new PrintMode(210000, 297000, PaperOrientation.Portrait, Ink.Mono, Binding.LongEdge, PageScale.Fit);
+        var mixed = Segments.Group(mixedMode, new PrintOptions(mixedMode, 2, "6,1-4,,", "2,3,6").Plan(6));
+        Check(mixed.Select(segment => string.Join(";", segment.Sheets.Select(sheet => sheet.Layout))).SequenceEqual(
+            ["1, blank", "2, 3", "4, blank", "6, blank", "1, blank", "2, 3", "4, blank", "6, blank"]),
+            "Website mixed duplex runs split at colour changes, page gaps and copy boundaries");
+        var laneFixture = new WindowsQueue("First", "Test", "USB001", "Fixture", "Fixture", DateTimeOffset.UtcNow);
+        var lanes = new PrinterLanes(2);
+        using (await lanes.Acquire(laneFixture).ConfigureAwait(false))
+        using (await lanes.Acquire(laneFixture with { Name = "Second", Port = "USB002" }).ConfigureAwait(false))
+        {
+            using var cancel = new CancellationTokenSource();
+            var alias = lanes.Acquire(laneFixture with { Name = "Alias" }, cancel.Token);
+            var third = lanes.Acquire(laneFixture with { Name = "Third", Port = "USB003" }, cancel.Token);
+            Check(!alias.IsCompleted && !third.IsCompleted, "Equal ports serialize and station capacity is bounded");
+            cancel.Cancel();
+            try { await Task.WhenAll(alias, third).ConfigureAwait(false); }
+            catch (OperationCanceledException) { }
+        }
+        var geometry = new PrintGeometry(300, 600, 2480, 7016, 59, 118, 2360, 6780);
+        geometry.CheckForm(210, 297);
+        Check(geometry.Map(25.4, 25.4) == (241, 482), "Physical offsets applied once per axis");
+        MustThrow<InvalidOperationException>(() => (geometry with { OffsetX = 200 }).CheckForm(210, 297));
+        MustThrow<InvalidOperationException>(() => (geometry with { Width = 2550 }).CheckForm(210, 297));
+
+        var folder = Directory.CreateTempSubdirectory("paperbridge-selftest-");
+        try
+        {
+            var ledger = new Ledger(folder.FullName);
+            var plan = JsonSerializer.Serialize(layout);
+            var accepted = ledger.Accept("one", plan);
+            Check(ledger.Accept("one", plan) == accepted, "Exact repeat");
+            MustThrow<InvalidOperationException>(() => ledger.Accept("one", "different"));
+            ledger.Move(accepted, AttemptState.Submitting, "Simulated intent");
+            var reopened = new Ledger(folder.FullName);
+            reopened.Reconcile();
+            var held = reopened.List().Single();
+            Check(held.State == AttemptState.NeedsReview && held.Revision == 2, "Crash after intent stays held");
+            MustThrow<InvalidOperationException>(() => reopened.Move(held, AttemptState.Submitting, "Unexpected repeat"));
+            MustThrow<InvalidOperationException>(() => reopened.Move(accepted, AttemptState.Submitting, "Stale revision"));
+            var testQueue = new WindowsQueue("Fixture queue", "Fixture driver", "USB001", "Unknown", "test", DateTimeOffset.UtcNow);
+            var calibration = reopened.PrepareCalibration(testQueue);
+            MustThrow<Microsoft.Data.Sqlite.SqliteException>(() => reopened.PrepareCalibration(testQueue));
+            calibration = reopened.UpdateCalibration(calibration, "Submitting", null, "test intent");
+            reopened.UpdateCalibration(calibration, "Submitting", 314, "test job identifier");
+            reopened.ReconcileCalibration();
+            var interrupted = reopened.Calibrations().Single();
+            Check(interrupted.State == "NeedsReview" && interrupted.WindowsJobId == 314, "Calibration restart keeps ambiguous job identity");
+            MustThrow<Microsoft.Data.Sqlite.SqliteException>(() => reopened.PrepareCalibration(testQueue));
+            reopened.UpdateCalibration(interrupted, "Confirmed", 314, "test operator verification");
+            reopened.RecordCalibrationMode(interrupted.Id, "fixture-mode", "driver-v1");
+            Check(reopened.HasReferenceVerification(testQueue, "driver-v1") &&
+                !reopened.HasReferenceVerification(testQueue, "driver-v2") &&
+                !reopened.HasReferenceVerification(testQueue with { Port = "USB099" }, "driver-v1"),
+                "Reference verification is bound to the printer and driver revision");
+            var prepared = new PreparedCache();
+            var preparedFixture = new PreparedDocument(1, [new PreparedPage(1, 210, 297)]);
+            var restoredFolder = Directory.CreateDirectory(Path.Combine(folder.FullName, "cache-restore"));
+            File.WriteAllText(DocumentPreparation.PagePath(folder.FullName, 1), "fixture");
+            Check(prepared.Store("authorized-intent", DateTimeOffset.UtcNow.AddMinutes(1), preparedFixture, folder.FullName) &&
+                prepared.Take("different-intent", restoredFolder.FullName) is null &&
+                prepared.Take("authorized-intent", restoredFolder.FullName) == preparedFixture &&
+                File.ReadAllText(DocumentPreparation.PagePath(restoredFolder.FullName, 1)) == "fixture" &&
+                prepared.Take("authorized-intent", restoredFolder.FullName) is null, "Encrypted cache releases only once to its authorized intent");
+            File.Delete(DocumentPreparation.PagePath(folder.FullName, 1));
+            Check(reopened.PrepareCalibration(testQueue).State == "Prepared", "New test only after operator decision");
+            var jobId = Guid.NewGuid();
+            var orderId = Guid.NewGuid().ToString();
+            var station = StationSettings.Empty();
+            var samePort = testQueue with { Name = "Second queue", Port = " usb001 " };
+            var separate = testQueue with { Name = "Other printer", Port = "USB002" };
+            var manualAlias = testQueue with { Name = "Manual alias", Port = "WSD-FIXTURE" };
+            station.PrinterGroups[PrinterDestination.Port(testQueue)] = "counter one";
+            station.PrinterGroups[PrinterDestination.Port(manualAlias)] = "Counter One";
+            var destination = PrinterDestination.Resolve(testQueue, station);
+            station.MaintenanceDestinations.Add(destination);
+            Check(station.InMaintenance(samePort, [testQueue, samePort, manualAlias, separate]) &&
+                station.InMaintenance(manualAlias, [testQueue, samePort, manualAlias, separate]) &&
+                !station.InMaintenance(separate, [testQueue, samePort, manualAlias, separate]), "Maintenance is shared only by a physical destination");
+            var acceptedDocument = reopened.AcceptDocument(jobId, "fixture", testQueue.Name, "manifest", new PrintJobContext(orderId, null, "{}"), destination);
+            Check(reopened.FindDocument(jobId)?.OrderId == orderId, "Stored order reference survives the job ledger round trip");
+            Check(acceptedDocument.Created && !reopened.AcceptDocument(jobId, "fixture", testQueue.Name, "manifest").Created, "Document submission idempotency");
+            MustThrow<InvalidOperationException>(() => reopened.AcceptDocument(jobId, "fixture", testQueue.Name, "tampered"));
+            var mode = new PrintMode(210000, 297000, PaperOrientation.Portrait, Ink.Mono, Binding.LongEdge, PageScale.Fit);
+            const double dip = 96.0 / 25.4;
+            var a4 = new System.Printing.PageMediaSize(System.Printing.PageMediaSizeName.ISOA4, 210 * dip, 297 * dip);
+            var a3 = new System.Printing.PageMediaSize(System.Printing.PageMediaSizeName.ISOA3, 297 * dip, 420 * dip);
+            var a3Request = mode with { WidthUm = 297000, HeightUm = 420000 };
+            Check(NativePrint.SelectPaper(a3Request, [a4, a3]).PageMediaSizeName == System.Printing.PageMediaSizeName.ISOA3,
+                "A3 takes precedence over the driver's first A4 form");
+            MustThrow<PrintValidationException>(() => NativePrint.SelectPaper(a3Request, [a4]));
+            MustThrow<PrintValidationException>(() => NativePrint.SelectPaper(a3Request, [a4, new System.Printing.PageMediaSize(297 * dip, 420 * dip)]));
+            var planned = Segments.Group(mode, new PrintOptions(mode, 2, "1-3").Plan(3));
+            Check(planned.Count == 2 && planned.All(segment => segment.Sheets[1].Back is null), "Blank back remains in its copy");
+            var submitting = reopened.BeginSegment(acceptedDocument.Job, 1, planned[0], "fixture-marker");
+            reopened.RecordSegmentId(submitting, 1, 452);
+            reopened.ReconcileDocuments();
+            Check(reopened.FindDocument(jobId)?.State == "NeedsReview" && reopened.DocumentSegments(jobId.ToString()).Single().WindowsId == 452,
+                "Paper submission crash preserves Windows segment evidence");
+            Check(reopened.HasAmbiguousDocument(testQueue.Name), "Uncertain print holds its printer");
+            var restarted = new Ledger(folder.FullName);
+            Check(restarted.HasDestinationHold(samePort, station, [samePort, manualAlias, separate]) &&
+                restarted.HasDestinationHold(manualAlias, station, [samePort, manualAlias, separate]) &&
+                !restarted.HasDestinationHold(separate, station, [samePort, manualAlias, separate]),
+                "Crash hold survives restart for aliases even when the original queue is missing");
+            NativePrint.CheckAdvanced(new System.Printing.PrintTicket
+            {
+                InputBin = System.Printing.InputBin.Manual, PageResolution = new System.Printing.PageResolution(600, 600)
+            }, System.Printing.InputBin.Manual, 600, 600);
+            MustThrow<InvalidOperationException>(() => NativePrint.CheckAdvanced(new System.Printing.PrintTicket(),
+                System.Printing.InputBin.Manual, 600, 600));
+            var placement = NativePrint.Placement(geometry, new PreparedPage(1, 200, 300), PageScale.Fit, new PhysicalAdjustment(1.01, 0.98, 1, -1));
+            Check(placement.Left >= 0 && placement.Top >= 0 && placement.Bottom <= geometry.PrintableHeight + 0.5, "Calibrated fit preserves printable bounds");
+            MustThrow<InvalidOperationException>(() => NativePrint.Placement(geometry, new PreparedPage(1, 295, 415), PageScale.Actual, new PhysicalAdjustment()));
+            await CheckRenderers(folder.FullName, mode).ConfigureAwait(false);
+            var neverEntered = true;
+            try
+            {
+                await SpoolWorker.Submit(folder.FullName, 1, "PaperBridge-nonexistent-" + Guid.NewGuid(),
+                    new NativePrint.DriverMode(new byte[220], geometry), "self-test", Ink.Mono, [null],
+                    () => neverEntered = false, _ => neverEntered = false, CancellationToken.None).ConfigureAwait(false);
+                throw new InvalidOperationException("The nonexistent print queue should fail before submission.");
+            }
+            catch (InvalidOperationException error) when (!error.Message.StartsWith("The nonexistent", StringComparison.Ordinal))
+            {
+                Check(neverEntered, "Spool worker failed before the physical submission boundary");
+            }
+            CheckIpp();
+            await CheckPairing(folder.FullName).ConfigureAwait(false);
+        }
+        finally { folder.Delete(recursive: true); }
+
+        Check(WindowsQueues.Discover().All(queue => queue.Source.StartsWith("Windows", StringComparison.Ordinal)), "Queue provenance");
+        var sample = new WindowsQueue("Test printer", "Test driver", "USB001", "Unknown", "Test", DateTimeOffset.UtcNow);
+        Check(NativePrint.IsPhysical(sample) &&
+            !NativePrint.IsPhysical(sample with { Port = "PORTPROMPT:" }) &&
+            !NativePrint.IsPhysical(sample with { Driver = "Microsoft Print to PDF" }), "Physical queue gate");
+        var preferred = sample with { Name = "Free printer", Port = "USB003" };
+        Check(LocalPrintCheck.Candidates([
+            sample with { Jobs = 5 }, preferred, sample with { Name = "Busy offline", StatusFlags = 128 },
+            sample with { Name = "In maintenance" }, sample with { Port = " nul: " },
+            sample with { Driver = "Adobe PDF", Port = "Documents" }
+        ], printer => printer.Name != "In maintenance").Select(candidate => candidate.Name).SequenceEqual([preferred.Name, sample.Name]),
+            "Local suggestions exclude virtual, offline and maintenance queues and rank by job count");
+        await using var host = await Loopback.Start(port: 0).ConfigureAwait(false);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        var url = new UriBuilder(host.Urls.Single()) { Scheme = "ws", Path = Loopback.Path }.Uri;
+        try
+        {
+            await using var conflict = await Loopback.Start(port: url.Port).ConfigureAwait(false);
+            throw new InvalidOperationException("A listener must fail when its port is occupied.");
+        }
+        catch (IOException error) when (error.GetBaseException() is System.Net.Sockets.SocketException) { }
+        using var rejected = new ClientWebSocket();
+        rejected.Options.AddSubProtocol(Loopback.Protocol);
+        rejected.Options.SetRequestHeader("Origin", "https://example.invalid");
+        try
+        {
+            await rejected.ConnectAsync(url, timeout.Token).ConfigureAwait(false);
+            throw new InvalidOperationException("Unexpected origin was accepted");
+        }
+        catch (WebSocketException) { }
+
+        using var socket = new ClientWebSocket();
+        socket.Options.AddSubProtocol(Loopback.Protocol);
+        socket.Options.SetRequestHeader("Origin", Loopback.Origin);
+        await socket.ConnectAsync(url, timeout.Token).ConfigureAwait(false);
+        var buffer = new byte[4096];
+        var hello = await socket.ReceiveAsync(new ArraySegment<byte>(buffer), timeout.Token).ConfigureAwait(false);
+        Check(Encoding.UTF8.GetString(buffer, 0, hello.Count).Contains("\"type\":\"hello\"", StringComparison.Ordinal), "Diagnostic hello");
+        var id = Guid.NewGuid();
+        var payload = JsonSerializer.SerializeToUtf8Bytes(new { v = 1, requestId = id, type = "jobs.submit", body = new { } });
+        await socket.SendAsync(new ArraySegment<byte>(payload), WebSocketMessageType.Text, true, timeout.Token).ConfigureAwait(false);
+        var denial = await socket.ReceiveAsync(new ArraySegment<byte>(buffer), timeout.Token).ConfigureAwait(false);
+        Check(Encoding.UTF8.GetString(buffer, 0, denial.Count).Contains("AUTH_REQUIRED", StringComparison.Ordinal), "Unauthenticated submission refused");
+        if (socket.State == WebSocketState.Open)
+            await socket.CloseAsync(WebSocketCloseStatus.NormalClosure, null, timeout.Token).ConfigureAwait(false);
+        await host.StopAsync(timeout.Token).ConfigureAwait(false);
+    }
+
+    private static void CheckIpp()
+    {
+        Check(IppStatus.TryLocalUri("ipp://192.168.1.20/ipp/print", out _) &&
+            !IppStatus.TryLocalUri("ipp://8.8.8.8/ipp/print", out _) &&
+            !IppStatus.TryLocalUri("ipp://127.0.0.1/ipp/print", out _), "Device telemetry stays on the configured private LAN");
+        using var packet = new MemoryStream();
+        packet.Write([1, 1, 0, 0, 0, 0, 0, 9, 4]);
+        Field(0x23, "printer-state", Integer(5));
+        Field(0x44, "printer-state-reasons", Encoding.UTF8.GetBytes("media-jam"));
+        Field(0x42, "marker-names", Encoding.UTF8.GetBytes("Black"));
+        Field(0x42, "", Encoding.UTF8.GetBytes("Cyan"));
+        Field(0x21, "marker-levels", Integer(60));
+        Field(0x21, "", Integer(-2));
+        packet.WriteByte(3);
+        var report = IppStatus.Parse(packet.ToArray(), 9, DateTimeOffset.UtcNow);
+        Check(report.State == "Stopped" && report.Reasons.SequenceEqual(["media-jam"]) &&
+            report.Supplies[0].Percentage == 60 && report.Supplies[1].Percentage is null, "IPP preserves unknown supply levels");
+        MustThrow<InvalidDataException>(() => IppStatus.Parse(packet.ToArray()[..^1], 9, DateTimeOffset.UtcNow));
+
+        static byte[] Integer(int value)
+        {
+            var number = new byte[4];
+            BinaryPrimitives.WriteInt32BigEndian(number, value);
+            return number;
+        }
+        void Field(byte tag, string name, byte[] value)
+        {
+            packet.WriteByte(tag);
+            var key = Encoding.ASCII.GetBytes(name);
+            packet.WriteByte(0);
+            packet.WriteByte((byte)key.Length);
+            packet.Write(key);
+            packet.WriteByte(0);
+            packet.WriteByte((byte)value.Length);
+            packet.Write(value);
+        }
+    }
+
+    private static async Task CheckRenderers(string folder, PrintMode mode)
+    {
+        var testYear = DateTimeOffset.UtcNow.Year;
+        var text = Path.Combine(folder, "sample.txt");
+        File.WriteAllText(text, $"PaperPrint test {testYear}\nPrint in the local worker.");
+        var png = Path.Combine(folder, "sample.png");
+        var jpg = Path.Combine(folder, "sample.jpg");
+        using (var sample = new Bitmap(32, 48))
+        using (var graphics = Graphics.FromImage(sample))
+        {
+            graphics.Clear(System.Drawing.Color.Orange);
+            sample.Save(png, ImageFormat.Png);
+            sample.Save(jpg, ImageFormat.Jpeg);
+        }
+        var pdf = Path.Combine(folder, "sample.pdf");
+        var contents = "%PDF-1.4\n";
+        var offsets = new List<int> { 0 };
+        var pdfObjects = new[] { "<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 600] /Resources << >> /Contents 4 0 R >>",
+            "<< /Length 20 >>\nstream\n0 0 100 100 re f\n   \nendstream" };
+        foreach (var value in pdfObjects)
+        {
+            offsets.Add(contents.Length);
+            contents += $"{offsets.Count - 1} 0 obj\n{value}\nendobj\n";
+        }
+        var xref = contents.Length;
+        contents += $"xref\n0 {offsets.Count}\n0000000000 65535 f \n" +
+            string.Concat(offsets.Skip(1).Select(value => $"{value:D10} 00000 n \n")) +
+            $"trailer\n<< /Size {offsets.Count} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n";
+        File.WriteAllText(pdf, contents, Encoding.ASCII);
+
+        var engine = new PrintEngine(new Ledger(folder), folder, StationSettings.Empty, () => {});
+        foreach (var document in new[] { text, png, jpg, pdf })
+        {
+            var before = Stopwatch.GetTimestamp();
+            var result = await engine.InspectLocal(document, new PrintOptions(mode, 2, "1")).ConfigureAwait(false);
+            measurements.Add($"Cold {Path.GetExtension(document)} local check (1 page, includes thumbnail): {Stopwatch.GetElapsedTime(before).TotalMilliseconds:F0} ms.");
+            Check(result.Approval.PageCount == 1 && result.Preview.Length > 8 && result.Summary.Contains("2 blank duplex backs") &&
+                result.Approval.Sha256 == Convert.ToHexStringLower(SHA256.HashData(File.ReadAllBytes(document))),
+                $"Local check with no printer: {Path.GetExtension(document)}");
+        }
+    }
+
+    private static async Task CheckPairing(string directory)
+    {
+        using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var pem = Path.Combine(directory, "test-signer.pem");
+        File.WriteAllText(pem, key.ExportSubjectPublicKeyInfoPem());
+        const string keyPathVariable = "PAPERBRIDGE_SIGNER_PUBLIC_KEY";
+        const string keyIdVariable = "PAPERBRIDGE_SIGNER_KEY_ID";
+        var previousPath = Environment.GetEnvironmentVariable(keyPathVariable);
+        var previousId = Environment.GetEnvironmentVariable(keyIdVariable);
+        Environment.SetEnvironmentVariable(keyPathVariable, pem);
+        Environment.SetEnvironmentVariable(keyIdVariable, "self-test");
+        try
+        {
+            int confirmations = 0;
+            Task<bool> Confirm(string label)
+            {
+                confirmations++;
+                return Task.FromResult(label == "Test Shop");
+            }
+            var pairing = Pairing.FromConfiguration(directory, Confirm)!;
+            var code = pairing.Begin();
+            var shop = Guid.NewGuid();
+            var signing = new SigningCredentials(new ECDsaSecurityKey(key) { KeyId = "self-test" }, SecurityAlgorithms.EcdsaSha256);
+            var handler = new JsonWebTokenHandler { SetDefaultTimesOnTokenCreation = false };
+            var browserChallenge = Base64UrlEncoder.Encode(RandomNumberGenerator.GetBytes(32));
+            string Grant(string kind, string challenge, Guid boundShop, string origin = Loopback.Origin)
+            {
+                var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+                var claims = new Dictionary<string, object>
+                {
+                    ["iss"] = Loopback.Origin, ["aud"] = Loopback.Protocol, ["iat"] = now, ["exp"] = now + 90,
+                    ["jti"] = Guid.NewGuid(), ["kind"] = kind, ["installationId"] = pairing.InstallationId,
+                    ["shopId"] = boundShop, ["origin"] = origin, ["challenge"] = challenge,
+                    ["keyFingerprint"] = pairing.Fingerprint, ["browserChallenge"] = browserChallenge
+                };
+                if (kind == "pair")
+                {
+                    claims["pairingHash"] = Base64UrlEncoder.Encode(SHA256.HashData(Encoding.UTF8.GetBytes(code.Value)));
+                    claims["shopLabel"] = "Test Shop";
+                }
+                return handler.CreateToken(JsonSerializer.Serialize(claims), signing);
+            }
+            var pairGrant = Grant("pair", "first", shop);
+            Check(await pairing.Authenticate(pairGrant, "wrong").ConfigureAwait(false) is null, "Reject mismatched challenge");
+            Check(await pairing.Authenticate(pairGrant, "first").ConfigureAwait(false) is not null && confirmations == 1, "Signed grant and desktop confirmation pair install");
+            Check(await pairing.Authenticate(pairGrant, "first").ConfigureAwait(false) is null, "Pair grant cannot be used again");
+            var reopened = Pairing.FromConfiguration(directory, Confirm)!;
+            Check(reopened.IsPaired && reopened.InstallationId == pairing.InstallationId, "DPAPI identity survives restart");
+            code = reopened.Begin();
+            Check(await reopened.Authenticate(Grant("pair", "wrong-shop", Guid.NewGuid()), "wrong-shop").ConfigureAwait(false) is null &&
+                confirmations == 1, "A fresh code cannot transfer a paired installation to another shop");
+            Check(await reopened.Authenticate(Grant("pair", "relink", shop), "relink").ConfigureAwait(false) is not null &&
+                confirmations == 2 && reopened.InstallationId == pairing.InstallationId, "A fresh code reconnects the original shop in a new browser");
+            Check(await reopened.Authenticate(Grant("session", "second", Guid.NewGuid()), "second").ConfigureAwait(false) is null, "Reject different shop");
+            var alternateGrant = Grant("session", "second-origin", shop, Loopback.AlternateOrigin);
+            Check(await reopened.Authenticate(alternateGrant, "second-origin").ConfigureAwait(false) is null &&
+                (await reopened.Authenticate(alternateGrant, "second-origin", origin: Loopback.AlternateOrigin).ConfigureAwait(false))?.Origin == Loopback.AlternateOrigin,
+                "Accept a PaperPrint Ink grant only on its own origin");
+            var session = await reopened.Authenticate(Grant("session", "third", shop), "third").ConfigureAwait(false);
+            Check(session is not null, "Accept bound session");
+            var proof = JsonSerializer.SerializeToUtf8Bytes(new
+            {
+                aud = Loopback.Protocol, installationId = reopened.InstallationId, shopId = shop, origin = Loopback.Origin,
+                browserChallenge, expires = session!.Expires.ToUnixTimeSeconds()
+            });
+            using var publicKey = ECDsa.Create();
+            publicKey.ImportSubjectPublicKeyInfo(Base64UrlEncoder.DecodeBytes(reopened.PublicKey), out _);
+            Check(publicKey.VerifyData(proof, Base64UrlEncoder.DecodeBytes(session.Proof), HashAlgorithmName.SHA256), "Installation signs browser challenge");
+            var webEngine = new PrintEngine(new Ledger(directory), directory, StationSettings.Empty, () => {});
+            await using var host = await Loopback.Start(reopened, engine: webEngine, port: 0).ConfigureAwait(false);
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(12));
+            using var socket = new ClientWebSocket();
+            socket.Options.AddSubProtocol(Loopback.Protocol);
+            socket.Options.SetRequestHeader("Origin", Loopback.Origin);
+            var url = new UriBuilder(host.Urls.Single()) { Scheme = "ws", Path = Loopback.Path }.Uri;
+            await socket.ConnectAsync(url, timeout.Token).ConfigureAwait(false);
+            async Task<JsonDocument> Receive()
+            {
+                var buffer = new byte[65536];
+                var frame = await socket.ReceiveAsync(new ArraySegment<byte>(buffer), timeout.Token).ConfigureAwait(false);
+                Check(frame.EndOfMessage && frame.MessageType == WebSocketMessageType.Text, "Expected a complete text response");
+                return JsonDocument.Parse(buffer.AsMemory(0, frame.Count));
+            }
+            Task Send(string type, object body) => socket.SendAsync(new ArraySegment<byte>(JsonSerializer.SerializeToUtf8Bytes(
+                new { v = 1, type, requestId = Guid.NewGuid(), body })), WebSocketMessageType.Text, true, timeout.Token);
+            using var hello = await Receive().ConfigureAwait(false);
+            var challenge = hello.RootElement.GetProperty("body").GetProperty("challenge").GetString()!;
+            await Send("authenticate", new { grant = Grant("session", challenge, shop) }).ConfigureAwait(false);
+            using var connected = await Receive().ConfigureAwait(false);
+            Check(connected.RootElement.GetProperty("type").GetString() == "authenticated", "Paired shop connects over IPv4 loopback");
+            await Send("printers.list", new { }).ConfigureAwait(false);
+            using var printers = await Receive().ConfigureAwait(false);
+            Check(printers.RootElement.GetProperty("body").GetProperty("printers").ValueKind == JsonValueKind.Array,
+                "Authenticated shop can retrieve Windows printer availability");
+            await Send("jobs.submit", new { grant = "unsigned-command" }).ConfigureAwait(false);
+            using var rejection = await Receive().ConfigureAwait(false);
+            Check(rejection.RootElement.GetProperty("body").GetProperty("code").GetString() == "AUTH_REQUIRED",
+                "An authenticated browser still needs a signed print grant");
+            await Send("jobs.submit", new { grant = Grant("prepare", challenge, shop) }).ConfigureAwait(false);
+            using var wrongGrant = await Receive().ConfigureAwait(false);
+            Check(wrongGrant.RootElement.GetProperty("body").GetProperty("code").GetString() == "AUTH_REQUIRED",
+                "A signed preparation grant cannot enter the print path");
+            await socket.CloseAsync(WebSocketCloseStatus.NormalClosure, null, timeout.Token).ConfigureAwait(false);
+            await host.StopAsync(timeout.Token).ConfigureAwait(false);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(keyPathVariable, previousPath);
+            Environment.SetEnvironmentVariable(keyIdVariable, previousId);
+        }
+    }
+
+    private static void Check(bool passed, string message)
+    {
+        if (!passed) throw new InvalidOperationException(message);
+    }
+
+    private static void MustThrow<T>(Action action) where T : Exception
+    {
+        try { action(); }
+        catch (T) { return; }
+        throw new InvalidOperationException($"Expected {typeof(T).Name}");
+    }
+}

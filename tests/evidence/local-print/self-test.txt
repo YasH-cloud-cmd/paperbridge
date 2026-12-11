@@ -1,0 +1,5 @@
+PASS: Local file inspection and preview, physical-only printer candidate ranking, WPF navigation, PDF/JPEG/PNG/TXT preparation, website layout parity, named-form enforcement, print recovery ledger, Windows queue discovery and signed local WebSocket sessions.
+Cold .txt local check (1 page, includes thumbnail): 1095 ms.
+Cold .png local check (1 page, includes thumbnail): 818 ms.
+Cold .jpg local check (1 page, includes thumbnail): 663 ms.
+Cold .pdf local check (1 page, includes thumbnail): 896 ms.

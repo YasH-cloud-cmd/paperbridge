@@ -1,0 +1,15 @@
+bin/
+obj/
+artifacts/
+.vs/
+.env
+.env.*
+!.env.example
+trusted-signer.json
+*.pem
+*.pfx
+*.p12
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.db
