@@ -64,7 +64,7 @@ internal static class NativePrint
         var hasNativeTray = WindowsPaperTray.TryReadKey(mode.Tray, out var trayId);
         if (hasNativeTray && !DriverProfiles.ReadPaperTrays(printer).Any(tray => tray.Id == trayId))
             throw new PrintValidationException("MEDIA_MISMATCH", "The configured Windows paper source is unavailable.");
-        if (hasNativeTray && capabilities.InputBinCapability.Contains(InputBin.AutoSelect))
+        if ((mode.Tray is null || hasNativeTray) && capabilities.InputBinCapability.Contains(InputBin.AutoSelect))
             request.InputBin = InputBin.AutoSelect;
         if (mode.Tray is not null && !hasNativeTray)
         {

@@ -71,10 +71,10 @@ internal sealed record PrinterPaperRouting(string Driver, string Port, string Dr
 internal static class PaperRouting
 {
     public static IReadOnlyList<PrintSegment> Plan(PrintOptions options, PreparedDocument document,
-        PrinterPaperRouting? policy, bool shopJob = false)
+        PrinterPaperRouting? policy)
     {
         var mode = options.Mode;
-        if (policy is null) return Segments.Group(mode, options.Plan(document.PageCount));
+        if (policy is null) return options.PlanSegments(document.PageCount);
 
         var requested = PaperDimensions.For(mode.WidthUm, mode.HeightUm);
         if (policy.MixedPdf && document.Pages.Count > 1 && document.Pages.Any(page => page.StockWidthMm.HasValue))
@@ -84,8 +84,6 @@ internal static class PaperRouting
             {
                 if (mode.Tray is not null)
                     throw new PrintValidationException("MEDIA_MISMATCH", "Use automatic tray selection for a mixed-size PDF.");
-                if (shopJob && !sizes.ContainsValue(requested))
-                    throw new PrintValidationException("MEDIA_MISMATCH", "The order's paper size is missing from the selected PDF pages.");
                 var pageModes = document.Pages.ToDictionary(page => page.Number, page =>
                 {
                     var paper = sizes[page.Number];

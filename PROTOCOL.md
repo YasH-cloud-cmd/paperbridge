@@ -1,6 +1,6 @@
 # PaperPrint shop integration
 
-The website owns payments, order approval, file tickets, and the decision to notify customers. A paired install owns local printer settings and the physical submission. The app binds to `127.0.0.1:17171` under `/bridge/v1`. Existing browser Local Network Access permission and an exact CSP connection rule may be required.
+The website owns payments, order approval, file tickets, printer selection, and the decision to notify customers. A paired install validates and submits the authorized settings to the exact Windows queue. The app binds to `127.0.0.1:17171` under `/bridge/v1`. Existing browser Local Network Access permission and an exact CSP connection rule may be required.
 
 Send one UTF-8 JSON envelope per WebSocket text message, with fields `v: 1`, `type`, `requestId` (UUID string), and `body` (object). Responses echo the request ID. The bridge's opening `hello` includes its fresh `challenge`, `installationId`, `installationPublicKey` (base64url SPKI), and `keyFingerprint` (base64url SHA-256 of SPKI) when signing is configured.
 
@@ -51,6 +51,8 @@ The job signer must use server-authoritative order, file, payment, and shop info
 ```
 
 Use `portrait` or `landscape`, `mono` or `colour`, `simplex`, `longEdge` or `shortEdge`, and `fit`, `actual` or `fill`. Empty page range means all pages. Empty override strings use the base mode. An explicit duplex override uses long-edge when the base mode is simplex. `startBy` is an absolute Unix time no more than 30 minutes ahead. One signed attempt carries one document. A multi-file order coordinator should track each file attempt and settle the order only when all intended output is verified.
+
+The signed paper dimensions apply to all selected pages in the document. With no signed tray, the selected Windows queue handles paper source selection. Local desktop tray mappings and mixed PDF settings apply only to files printed from Bridge's desktop window.
 
 For cancellation use `kind=cancelPrint` with common fields and `attemptId` only. A cancellation can stop additional work, but it cannot prove that any already-spooled sheets were recalled.
 

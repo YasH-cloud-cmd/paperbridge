@@ -396,7 +396,7 @@ internal static class SelfTest
             new(4, 148, 210, 148, 210), new(5, 215.9, 355.6, 215.9, 355.6),
             new(6, 182.399, 256.701, 182.399, 256.701)
         ]);
-        var plan = PaperRouting.Plan(options, document, policy, shopJob: true);
+        var plan = PaperRouting.Plan(options, document, policy);
         Check(plan.Count == 10 && plan.Take(5).Select(segment => segment.Mode.Tray).SequenceEqual(routes.Select(route => route.Tray.Key)) &&
             plan.Take(5).Select(segment => segment.Mode.Orientation).SequenceEqual([PaperOrientation.Portrait, PaperOrientation.Landscape,
                 PaperOrientation.Portrait, PaperOrientation.Portrait, PaperOrientation.Portrait]) &&
@@ -405,15 +405,15 @@ internal static class SelfTest
             "Mixed stock uses five verified source IDs, collates each copy and closes duplex sheets at a size change");
         var summary = LocalPrintCheck.PageSummary(document, options, plan, policy);
         Check(summary.Contains("10 sheets · 8 blank duplex backs") && summary.Contains("Legal · Tray 4"), "Local preflight reports actual mixed stock and tray");
-        var standard = PaperRouting.Plan(options, document, policy with { MixedPdf = false }, shopJob: true);
+        var standard = PaperRouting.Plan(options, document, policy with { MixedPdf = false });
         Check(standard.All(segment => segment.Mode.WidthUm == 210000 && segment.Mode.Tray == routes[0].Tray.Key),
-            "Opt-in is required to use PDF dimensions for a website job");
+            "Opt-in is required to use PDF dimensions when printing from the desktop");
         var onePage = new PreparedDocument(6, [document.Pages[1]]);
-        var fixedSize = PaperRouting.Plan(options with { Range = "2" }, onePage, policy, shopJob: true);
+        var fixedSize = PaperRouting.Plan(options with { Range = "2" }, onePage, policy);
         Check(fixedSize.All(segment => segment.Mode.WidthUm == 210000 && segment.Mode.Tray == routes[0].Tray.Key),
             "Only the selected pages participate in mixed-size detection");
         var a3 = PaperRouting.Plan(options with { Mode = mode with { WidthUm = 297000, HeightUm = 420000 }, Range = "2" },
-            onePage, policy, shopJob: true);
+            onePage, policy);
         Check(a3.All(segment => segment.Mode.Tray == routes[1].Tray.Key), "A3 selects the A3 tray independently of the Windows default");
         var custom = PaperRouting.Plan(options with { Mode = mode with { WidthUm = 182400, HeightUm = 256700 }, Range = "2" },
             onePage, policy);
@@ -421,9 +421,22 @@ internal static class SelfTest
         MustThrow<PrintValidationException>(() => PaperRouting.Plan(options, document, policy with { Routes = routes[..^1] }));
         MustThrow<PrintValidationException>(() => PaperRouting.Plan(options, document,
             policy with { Routes = [.. routes[..^1], routes[^1] with { Tray = routes[0].Tray }] }));
-        MustThrow<PrintValidationException>(() => PaperRouting.Plan(options with { Mode = mode with { WidthUm = 105000, HeightUm = 148000 } },
-            document, policy, shopJob: true));
         MustThrow<PrintValidationException>(() => PaperRouting.Plan(options with { Mode = mode with { Tray = "Manual" } }, document, policy));
+
+        foreach (var paper in sizes[..4])
+        {
+            var signedMode = mode with { WidthUm = paper.WidthUm, HeightUm = paper.HeightUm };
+            var signed = new PrintOptions(signedMode, 2, "2-5", "2-3", "2-4").PlanSegments(document.PageCount);
+            Check(signed.All(segment => segment.Mode.WidthUm == paper.WidthUm && segment.Mode.HeightUm == paper.HeightUm &&
+                    segment.Mode.Tray is null && segment.Mode.Orientation == PaperOrientation.Portrait &&
+                    segment.Mode.Scale == PageScale.Fit) &&
+                signed.Select(segment => (segment.Mode.Ink, segment.Mode.Binding)).SequenceEqual(
+                    [(Ink.Colour, Binding.LongEdge), (Ink.Mono, Binding.LongEdge), (Ink.Mono, Binding.Simplex),
+                     (Ink.Colour, Binding.LongEdge), (Ink.Mono, Binding.LongEdge), (Ink.Mono, Binding.Simplex)]) &&
+                signed.SelectMany(segment => segment.Sheets.Select(sheet => sheet.Layout)).SequenceEqual(
+                    ["2, 3", "4, blank", "5", "2, 3", "4, blank", "5"]),
+                $"Dashboard {paper.Label} keeps its requested stock, scale, colour, sides, page range and copies");
+        }
 
         var settingsFile = Path.Combine(folder, "paper-routes.json");
         var settings = StationSettings.Empty();

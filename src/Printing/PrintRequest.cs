@@ -27,6 +27,8 @@ internal sealed record PrintMode(int WidthUm, int HeightUm, PaperOrientation Ori
 
 internal sealed record PrintOptions(PrintMode Mode, int Copies, string Range, string ColourRanges = "", string DuplexRanges = "")
 {
+    public IReadOnlyList<PrintSegment> PlanSegments(int pageCount) => Segments.Group(Mode, Plan(pageCount));
+
     public IReadOnlyList<Sheet> Plan(int pageCount, IReadOnlyDictionary<int, PrintMode>? pageModes = null)
     {
         Mode.Validate();

@@ -138,7 +138,7 @@ internal sealed class PrintEngine : IDisposable
                 if (ledger.HasDestinationHold(queue, station, queues))
                     throw new InvalidOperationException("Resolve the preceding uncertain job on this printer.");
                 var policy = station.PaperRouting.GetValueOrDefault(queue.Name);
-                var segments = PlanMedia(queue, options, document, policy, shopJob: false);
+                var segments = PlanLocalMedia(queue, options, document, policy);
                 _ = Preflight(queue, segments, document);
                 results.Add(new(queue, null, LocalPrintCheck.PageSummary(document, options, segments, policy)));
             }
@@ -203,8 +203,7 @@ internal sealed class PrintEngine : IDisposable
             await Download(file, path, until, deadline.Token).ConfigureAwait(false);
             var document = await DocumentPreparation.RunWorker(path, work, options, deadline.Token).ConfigureAwait(false);
             if (document.PageCount != file.PageCount) return "PageCountMismatch";
-            var policy = settings().PaperRouting.GetValueOrDefault(route.Queue.Name);
-            Preflight(route.Queue, PlanMedia(route.Queue, options, document, policy, shopJob: true), document);
+            Preflight(route.Queue, options.PlanSegments(document.PageCount), document);
             if (!deadline.IsCancellationRequested && preparedCache.Store(key, until, document, work)) return "Prepared";
             return "Unavailable";
         }
@@ -257,9 +256,10 @@ internal sealed class PrintEngine : IDisposable
                 // Enqueue workspace reservations in admission order. Later
                 // prepared documents cannot exhaust the budget ahead of an earlier one.
                 var workspace = workspaces.WaitAsync(cancellation.Token);
+                var localPaperPolicy = file is null ? local.PaperRouting.GetValueOrDefault(target.Name) : null;
                 changed();
                 _ = Task.Run(() => Execute(accepted.Job, target, options, file, source, startBy, destination,
-                    approval, ticket, workspace, local.PaperRouting.GetValueOrDefault(target.Name), cancellation.Token));
+                    approval, ticket, workspace, localPaperPolicy, cancellation.Token));
             }
             return accepted.Job;
         }
@@ -326,7 +326,8 @@ internal sealed class PrintEngine : IDisposable
             var inventory = Inventory.Snapshot;
             var driverCheck = Stopwatch.GetTimestamp();
             var current = RevalidateDestination();
-            var segments = PlanMedia(current, options, document, paperPolicy, shopJob: file is not null);
+            var segments = file is null ? PlanLocalMedia(current, options, document, paperPolicy) :
+                options.PlanSegments(document.PageCount);
             var modes = Preflight(current, segments, document);
             BridgeTiming.Elapsed("driver-validation", driverCheck);
             for (var index = 0; index < segments.Count; index++)
@@ -396,7 +397,7 @@ internal sealed class PrintEngine : IDisposable
         }
 
         bool MediaPolicyChanged(StationSettings station) =>
-            !ReferenceEquals(paperPolicy, station.PaperRouting.GetValueOrDefault(target.Name));
+            file is null && !ReferenceEquals(paperPolicy, station.PaperRouting.GetValueOrDefault(target.Name));
 
         WindowsQueue RevalidateDestination()
         {
@@ -450,12 +451,12 @@ internal sealed class PrintEngine : IDisposable
         return (local, Convert.ToHexStringLower(hash.GetHashAndReset()));
     }
 
-    private static IReadOnlyList<PrintSegment> PlanMedia(WindowsQueue queue, PrintOptions options, PreparedDocument document,
-        PrinterPaperRouting? policy, bool shopJob)
+    private static IReadOnlyList<PrintSegment> PlanLocalMedia(WindowsQueue queue, PrintOptions options, PreparedDocument document,
+        PrinterPaperRouting? policy)
     {
         if (policy is not null && !policy.Matches(queue, DriverProfiles.Version(queue)))
             throw new PrintValidationException("MEDIA_MISMATCH", "Review the tray mappings after the Windows printer or driver changed.");
-        var segments = PaperRouting.Plan(options, document, policy, shopJob);
+        var segments = PaperRouting.Plan(options, document, policy);
         if (policy is not null)
         {
             var usedTrays = segments.Select(segment => segment.Mode.Tray).Distinct();
