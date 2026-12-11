@@ -480,6 +480,24 @@ internal static class SelfTest
             await Send("authenticate", new { grant = Grant("session", challenge, shop) }).ConfigureAwait(false);
             using var connected = await Receive().ConfigureAwait(false);
             Check(connected.RootElement.GetProperty("type").GetString() == "authenticated", "Paired shop connects over IPv4 loopback");
+            await Send("bridge.health", new { }).ConfigureAwait(false);
+            using var health = await Receive().ConfigureAwait(false);
+            Check(health.RootElement.GetProperty("type").GetString() == "bridge.health" &&
+                health.RootElement.GetProperty("body").GetProperty("local").GetBoolean(), "V1 health envelope");
+            var receiptId = Guid.NewGuid();
+            new Ledger(directory).AcceptDocument(receiptId, shop.ToString(), "Fixture queue", "fixture");
+            await Send("jobs.get", new { attemptId = receiptId }).ConfigureAwait(false);
+            using var status = await Receive().ConfigureAwait(false);
+            var signed = status.RootElement.GetProperty("body").GetProperty("signedReceipt").GetString()!.Split('.');
+            var receiptBytes = Base64UrlEncoder.DecodeBytes(signed[0]);
+            Check(publicKey.VerifyData(receiptBytes, Base64UrlEncoder.DecodeBytes(signed[1]), HashAlgorithmName.SHA256),
+                "V1 status contains a verifiable receipt from the pinned installation");
+            using var receipt = JsonDocument.Parse(receiptBytes);
+            Check(receipt.RootElement.GetProperty("attemptId").GetGuid() == receiptId &&
+                receipt.RootElement.GetProperty("state").GetString() == "Accepted", "V1 receipt binds the attempt and state");
+            await Send("jobs.cancel", new { grant = "unsigned-command" }).ConfigureAwait(false);
+            using var cancelFailure = await Receive().ConfigureAwait(false);
+            Check(cancelFailure.RootElement.GetProperty("body").GetProperty("code").GetString() == "AUTH_REQUIRED", "V1 cancel requires a signed grant");
             await Send("printers.list", new { }).ConfigureAwait(false);
             using var printers = await Receive().ConfigureAwait(false);
             Check(printers.RootElement.GetProperty("body").GetProperty("printers").ValueKind == JsonValueKind.Array,
