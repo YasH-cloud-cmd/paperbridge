@@ -52,10 +52,25 @@ internal static class SelfTest
             BridgeSetup.WriteShortcut(folder.FullName, Environment.ProcessPath!);
             var shortcut = Path.Combine(folder.FullName, "PaperBridge.lnk");
             Check(File.Exists(shortcut) && new FileInfo(shortcut).Length > 0, "Create the installed app's Desktop shortcut");
-            var window = new MainWindow(folder.FullName);
-            Check(window.Views.SelectedIndex == 5, "Local document workspace is the initial desktop screen");
-            Check(window.PrintQueuePicker.Items.Count == 0 && !window.SubmitLocalButton.IsEnabled,
-                "The local workspace starts without a printer or authorized print");
+            using var station = new StationHost(folder.FullName, System.Windows.Threading.Dispatcher.CurrentDispatcher);
+            Check(Application.Current.MainWindow is null && station.Engine is not null, "Engine can initialize without constructing a window");
+            var status = new StatusWindow(station, () => {});
+            var statusSurface = (FrameworkElement)status.Content;
+            Check(statusSurface is System.Windows.Controls.StackPanel,
+                "Default desktop screen presents station status and pairing");
+            foreach (var dpi in new[] { 96, 144, 192 })
+            {
+                statusSurface.Measure(new System.Windows.Size(460, 300));
+                statusSurface.Arrange(new System.Windows.Rect(0, 0, 460, 300));
+                statusSurface.UpdateLayout();
+                var bitmap = new RenderTargetBitmap(460 * dpi / 96, 300 * dpi / 96, dpi, dpi, PixelFormats.Pbgra32);
+                bitmap.Render(statusSurface);
+                Check(bitmap.PixelWidth >= 460, $"Status window renders at {dpi * 100 / 96}%");
+            }
+            status.Close();
+            var window = new MainWindow(station);
+            window.ShowPage(4);
+            Check(window.Views.SelectedIndex == 4, "Diagnostics opens its connection and support view");
             var surface = (FrameworkElement)window.Content;
             var suite = Array.IndexOf(args, "--capture-suite");
             if (suite >= 0 && suite + 1 < args.Length)
@@ -120,6 +135,24 @@ internal static class SelfTest
         }
         Check(MainWindow.ListenerBackoff(1) == TimeSpan.FromSeconds(2) &&
             MainWindow.ListenerBackoff(int.MaxValue) == TimeSpan.FromSeconds(60), "Fixed port retry remains bounded");
+        var order = new SubmissionOrder();
+        using var first = order.Reserve("PORT:UTF8-α");
+        using var cancelled = order.Reserve("port:utf8-α");
+        using var last = order.Reserve("PORT:UTF8-α");
+        using var other = order.Reserve("PORT:USB002");
+        await first.WaitAsync(CancellationToken.None);
+        await other.WaitAsync(CancellationToken.None);
+        cancelled.Dispose();
+        var waiting = last.WaitAsync(CancellationToken.None);
+        Check(!waiting.IsCompleted, "Cancelled reservation cannot let a later alias overtake an active one");
+        first.Dispose();
+        await waiting.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+        foreach (var installed in WindowsQueues.Discover())
+        {
+            var details = WindowsQueues.ReadQueue(installed.Name);
+            Check(details.Name == installed.Name && details.Port == installed.Port && details.Driver == installed.Driver,
+                "Per-queue hydration preserves the V1 queue, driver and port tuple");
+        }
         var pages = Enumerable.Range(1, 5).Select(i => new Page(i, Ink.Mono, i <= 3 ? Binding.LongEdge : Binding.Simplex)).ToArray();
         var layout = SheetPlan.Build(5, pages, 2);
         Check(layout.Select(sheet => sheet.Layout).SequenceEqual(["1, 2", "3, blank", "4", "5", "1, 2", "3, blank", "4", "5"]), "Duplex grouping and collation");
@@ -184,7 +217,7 @@ internal static class SelfTest
                 !reopened.HasReferenceVerification(testQueue, "driver-v2") &&
                 !reopened.HasReferenceVerification(testQueue with { Port = "USB099" }, "driver-v1"),
                 "Reference verification is bound to the printer and driver revision");
-            var prepared = new PreparedCache();
+            using var prepared = new PreparedCache();
             var preparedFixture = new PreparedDocument(1, [new PreparedPage(1, 210, 297)]);
             var restoredFolder = Directory.CreateDirectory(Path.Combine(folder.FullName, "cache-restore"));
             File.WriteAllText(DocumentPreparation.PagePath(folder.FullName, 1), "fixture");
@@ -415,7 +448,7 @@ internal static class SelfTest
             var signing = new SigningCredentials(new ECDsaSecurityKey(key) { KeyId = "self-test" }, SecurityAlgorithms.EcdsaSha256);
             var handler = new JsonWebTokenHandler { SetDefaultTimesOnTokenCreation = false };
             var browserChallenge = Base64UrlEncoder.Encode(RandomNumberGenerator.GetBytes(32));
-            string Grant(string kind, string challenge, Guid boundShop, string origin = Loopback.Origin)
+            string Grant(string kind, string challenge, Guid boundShop, string origin = Loopback.Origin, Guid? preparationId = null)
             {
                 var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
                 var claims = new Dictionary<string, object>
@@ -429,6 +462,19 @@ internal static class SelfTest
                 {
                     claims["pairingHash"] = Base64UrlEncoder.Encode(SHA256.HashData(Encoding.UTF8.GetBytes(code.Value)));
                     claims["shopLabel"] = "Test Shop";
+                }
+                if (preparationId is { } attempt)
+                {
+                    claims.Remove("challenge");
+                    claims["attemptId"] = attempt;
+                    if (kind == "cancelPrint") return handler.CreateToken(JsonSerializer.Serialize(claims), signing);
+                    claims["orderId"] = Guid.NewGuid();
+                    claims["printerId"] = "fixture-unavailable";
+                    claims["prepareUntil"] = now + 120;
+                    claims["file"] = new { originUrl = $"{Loopback.Origin}/api/public/print-file/{new string('a', 64)}.pdf",
+                        extension = ".pdf", pageCount = 1, length = 1, sha256 = new string('b', 64) };
+                    claims["options"] = new { mode = new { widthUm = 210000, heightUm = 297000, orientation = "portrait",
+                        ink = "mono", binding = "simplex", scale = "fit" }, copies = 1, range = "" };
                 }
                 return handler.CreateToken(JsonSerializer.Serialize(claims), signing);
             }
@@ -458,7 +504,13 @@ internal static class SelfTest
             using var publicKey = ECDsa.Create();
             publicKey.ImportSubjectPublicKeyInfo(Base64UrlEncoder.DecodeBytes(reopened.PublicKey), out _);
             Check(publicKey.VerifyData(proof, Base64UrlEncoder.DecodeBytes(session.Proof), HashAlgorithmName.SHA256), "Installation signs browser challenge");
-            var webEngine = new PrintEngine(new Ledger(directory), directory, StationSettings.Empty, () => {});
+            var preparing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var finishPreparation = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var webEngine = new PrintEngine(new Ledger(directory), directory, StationSettings.Empty, () => {}, token =>
+            {
+                preparing.TrySetResult();
+                return finishPreparation.Task.WaitAsync(token);
+            });
             await using var host = await Loopback.Start(reopened, engine: webEngine, port: 0).ConfigureAwait(false);
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(12));
             using var socket = new ClientWebSocket();
@@ -510,6 +562,26 @@ internal static class SelfTest
             using var wrongGrant = await Receive().ConfigureAwait(false);
             Check(wrongGrant.RootElement.GetProperty("body").GetProperty("code").GetString() == "AUTH_REQUIRED",
                 "A signed preparation grant cannot enter the print path");
+            var pendingId = Guid.NewGuid();
+            await Send("jobs.prepare", new { grant = Grant("prepare", challenge, shop, preparationId: pendingId) }).ConfigureAwait(false);
+            try
+            {
+                await preparing.Task.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+                await Send("bridge.health", new {}).ConfigureAwait(false);
+                using var whilePreparing = await Receive().ConfigureAwait(false);
+                Check(whilePreparing.RootElement.GetProperty("type").GetString() == "bridge.health",
+                    "Health responds while an authenticated prepare request waits");
+                Check(webEngine.Find(pendingId) is null, "Preparation does not register a durable print attempt");
+                await Send("jobs.cancel", new { grant = Grant("cancelPrint", challenge, shop, preparationId: pendingId) }).ConfigureAwait(false);
+                using var preparationCancel = await Receive().ConfigureAwait(false);
+                Check(preparationCancel.RootElement.GetProperty("body").GetProperty("code").GetString() == "JOB_UNAVAILABLE",
+                    "V1 cancel does not invent a print attempt for preparation-only work");
+            }
+            finally { finishPreparation.TrySetResult(); }
+            using var preparedStatus = await Receive().ConfigureAwait(false);
+            Check(preparedStatus.RootElement.GetProperty("type").GetString() == "jobs.prepare" &&
+                preparedStatus.RootElement.GetProperty("body").GetProperty("state").GetString() == "Unavailable",
+                "V1 preparation preserves its envelope and missing-printer meaning");
             await socket.CloseAsync(WebSocketCloseStatus.NormalClosure, null, timeout.Token).ConfigureAwait(false);
             await host.StopAsync(timeout.Token).ConfigureAwait(false);
         }

@@ -13,6 +13,9 @@ public partial class App : Application
     private System.Drawing.Icon? appIcon;
     private EventWaitHandle? showRequest;
     private RegisteredWaitHandle? showWait;
+    private StationHost? station;
+    private StatusWindow? statusWindow;
+    private MainWindow? diagnostics;
     private bool canClose;
 
     protected override void OnStartup(StartupEventArgs e)
@@ -81,24 +84,14 @@ public partial class App : Application
             return;
         }
 
-        var window = new MainWindow();
-        MainWindow = window;
+        station = new StationHost(DataDirectory, Dispatcher);
         showRequest = new EventWaitHandle(false, EventResetMode.AutoReset, name + "-Show");
         showWait = ThreadPool.RegisterWaitForSingleObject(showRequest, (_, _) =>
             Dispatcher.BeginInvoke((Action)ShowWindow), null, Timeout.Infinite, executeOnlyOnce: false);
-        window.Closing += (_, args) =>
-        {
-            if (canClose) return;
-            args.Cancel = true;
-            window.Hide();
-        };
         var menu = new Forms.ContextMenuStrip();
         menu.Items.Add("Open PaperBridge", null, (_, _) => Dispatcher.Invoke(ShowWindow));
-        menu.Items.Add("Print documents", null, (_, _) => Dispatcher.Invoke(() => { ShowWindow(); window.ShowPage(5); }));
-        menu.Items.Add("Open shop dashboard", null, (_, _) => Dispatcher.Invoke(window.OpenShopDashboard));
-        menu.Items.Add("Printers", null, (_, _) => Dispatcher.Invoke(() => { ShowWindow(); window.ShowPage(1); }));
-        menu.Items.Add("Recovery centre", null, (_, _) => Dispatcher.Invoke(() => { ShowWindow(); window.ShowPage(3); }));
-        menu.Items.Add("Connection and support", null, (_, _) => Dispatcher.Invoke(() => { ShowWindow(); window.ShowPage(4); }));
+        menu.Items.Add("Open PaperPrint", null, (_, _) => Dispatcher.Invoke(OpenDashboard));
+        menu.Items.Add("Diagnostics", null, (_, _) => Dispatcher.Invoke(ShowDiagnostics));
         menu.Items.Add(new Forms.ToolStripSeparator());
         menu.Items.Add("Exit", null, (_, _) => Dispatcher.Invoke(ExitBridge));
         appIcon = System.Drawing.Icon.ExtractAssociatedIcon(Environment.ProcessPath!);
@@ -108,28 +101,62 @@ public partial class App : Application
         };
         tray.DoubleClick += (_, _) => Dispatcher.Invoke(ShowWindow);
         if (Array.IndexOf(e.Args, "--tray") < 0) ShowWindow();
-        window.StartConfiguredListener();
+        _ = station.StartAsync();
         Microsoft.Win32.SystemEvents.PowerModeChanged += OnPowerChanged;
     }
 
     private void ShowWindow()
     {
-        MainWindow.Show();
-        if (MainWindow.WindowState == WindowState.Minimized) MainWindow.WindowState = WindowState.Normal;
-        MainWindow.Activate();
+        if (station is null) return;
+        if (statusWindow is null)
+        {
+            statusWindow = new StatusWindow(station, ShowDiagnostics);
+            statusWindow.Closed += (_, _) => statusWindow = null;
+        }
+        Reveal(statusWindow);
+    }
+
+    private void ShowDiagnostics()
+    {
+        if (station is null) return;
+        if (diagnostics is null)
+        {
+            diagnostics = new MainWindow(station);
+            diagnostics.ShowPage(4);
+            diagnostics.Closing += (_, args) =>
+            {
+                if (canClose || !diagnostics.CalibrationInProgress) return;
+                args.Cancel = true;
+                diagnostics.Hide();
+            };
+            diagnostics.Closed += (_, _) => diagnostics = null;
+        }
+        Reveal(diagnostics);
+    }
+
+    private static void Reveal(Window window)
+    {
+        window.Show();
+        if (window.WindowState == WindowState.Minimized) window.WindowState = WindowState.Normal;
+        window.Activate();
+    }
+
+    private void OpenDashboard()
+    {
+        try { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(Loopback.Origin + "/shopkeeper") { UseShellExecute = true }); }
+        catch (System.ComponentModel.Win32Exception) { ShowWindow(); }
     }
 
     private async void ExitBridge()
     {
         if (canClose) return;
-        var window = (MainWindow)MainWindow;
-        if (window.CalibrationInProgress || window.PrintInProgress)
+        if (station?.IsBusy == true || diagnostics?.CalibrationInProgress == true)
         {
             MessageBox.Show("A print job is in progress. Wait for its Windows submission to finish before exiting.", "PaperBridge");
             return;
         }
         canClose = true;
-        try { await window.StopListener(); }
+        try { if (station is not null) await station.StopAsync(); }
         finally { Shutdown(); }
     }
 
@@ -139,6 +166,7 @@ public partial class App : Application
         tray?.ContextMenuStrip?.Dispose();
         tray?.Dispose();
         appIcon?.Dispose();
+        station?.Dispose();
         showWait?.Unregister(null);
         showRequest?.Dispose();
         instance?.ReleaseMutex();
@@ -149,7 +177,7 @@ public partial class App : Application
     private void OnPowerChanged(object sender, Microsoft.Win32.PowerModeChangedEventArgs e)
     {
         if (e.Mode == Microsoft.Win32.PowerModes.Resume && !Dispatcher.HasShutdownStarted)
-            Dispatcher.BeginInvoke(() => ((MainWindow?)MainWindow)?.RefreshAfterWake());
+            Dispatcher.BeginInvoke(() => station?.Wake());
     }
 
     internal static string DataDirectory => Path.Combine(

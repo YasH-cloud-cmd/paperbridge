@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Net;
@@ -19,7 +20,7 @@ internal sealed record AuthorizedFile(string OriginUrl, string Extension, int Pa
 internal sealed class PrintQueueFullException() : InvalidOperationException("Bridge is at capacity. Wait for an active print job to finish.");
 internal sealed record PrinterRoute(string Id, WindowsQueue Queue, bool Enabled, bool Maintenance);
 
-internal sealed class PrintEngine
+internal sealed class PrintEngine : IDisposable
 {
     private static readonly HttpClient files = new(new HttpClientHandler
     {
@@ -30,7 +31,11 @@ internal sealed class PrintEngine
     private readonly string workRoot;
     private readonly Func<StationSettings> settings;
     private readonly Action changed;
+    private readonly Func<CancellationToken, Task>? beforePreparation;
     private readonly PrinterLanes lanes = new(2);
+    private readonly SubmissionOrder orderOfSubmission = new();
+    private readonly SemaphoreSlim workspaces = new(2);
+    internal PrinterInventory Inventory { get; }
     private readonly ConcurrentDictionary<Guid, CancellationTokenSource> active = new();
     private readonly ConcurrentDictionary<string, DeviceReport> telemetry = new();
     private readonly CancellationTokenSource stopping = new();
@@ -51,7 +56,7 @@ internal sealed class PrintEngine
         var destination = PrinterDestination.Resolve(queue, settings());
         using var lane = await lanes.Acquire(destination).ConfigureAwait(false);
         var current = settings();
-        var inventory = await Task.Run(WindowsQueues.Discover).ConfigureAwait(false);
+        var inventory = Inventory.Snapshot;
         if (Paused || PrinterDestination.Resolve(queue, current) != destination ||
             current.InMaintenance(queue, inventory) || ledger.HasDestinationHold(queue, current, inventory))
             throw new InvalidOperationException("The station or selected printer is paused.");
@@ -60,18 +65,23 @@ internal sealed class PrintEngine
 
     public bool Cancel(Guid id, string shop)
     {
-        var job = ledger.FindDocument(id);
-        if (job?.Shop != shop || !active.TryGetValue(id, out var execution)) return false;
-        try { execution.Cancel(); return true; }
-        catch (ObjectDisposedException) { return false; }
+        lock (admission)
+        {
+            var job = ledger.FindDocument(id);
+            if (job?.Shop != shop || !active.TryGetValue(id, out var execution)) return false;
+            try { execution.Cancel(); return true; }
+            catch (ObjectDisposedException) { return false; }
+        }
     }
 
-    public PrintEngine(Ledger ledger, string data, Func<StationSettings> settings, Action changed)
+    public PrintEngine(Ledger ledger, string data, Func<StationSettings> settings, Action changed,
+        Func<CancellationToken, Task>? beforePreparation = null)
     {
         this.ledger = ledger;
         this.data = data;
         this.settings = settings;
         this.changed = changed;
+        this.beforePreparation = beforePreparation;
         workRoot = Path.GetFullPath(Path.Combine(data, "render-work"));
         Directory.CreateDirectory(workRoot);
         if ((File.GetAttributes(workRoot) & FileAttributes.ReparsePoint) != 0)
@@ -79,6 +89,7 @@ internal sealed class PrintEngine
         foreach (var leftover in Directory.EnumerateDirectories(workRoot))
             if (Guid.TryParseExact(Path.GetFileName(leftover), "N", out _)) Cleanup(leftover);
         ledger.ReconcileDocuments();
+        Inventory = new();
     }
 
     public PrintJob QueueLocal(string path, WindowsQueue queue, PrintOptions options, LocalPrintApproval approval)
@@ -127,7 +138,7 @@ internal sealed class PrintEngine
             {
                 if (ledger.HasDestinationHold(queue, station, queues))
                     throw new InvalidOperationException("Resolve the preceding uncertain job on this printer.");
-                _ = Preflight(queue, segments, document, shopJob: false);
+                _ = Preflight(queue, segments, document);
                 results.Add(new(queue, null));
             }
             catch (Exception error) when (error is InvalidOperationException or ArgumentException or System.Printing.PrintSystemException or
@@ -150,8 +161,10 @@ internal sealed class PrintEngine
             if (existing.Shop != shop.ToString() || existing.Intent != intent) throw new InvalidOperationException("IDEMPOTENCY_CONFLICT");
             return existing;
         }
+        var lookup = Stopwatch.GetTimestamp();
         var route = Discover().SingleOrDefault(route => route.Id == printerId)
             ?? throw new InvalidOperationException("The requested Windows printer is unavailable.");
+        BridgeTiming.Elapsed("route-lookup", lookup);
         if (!route.Enabled || route.Maintenance) throw new InvalidOperationException("This shop printer is disabled or under maintenance.");
         return Queue(id, shop.ToString(), route.Queue, options, file, path.AbsoluteUri, startBy, intent, order);
     }
@@ -164,13 +177,19 @@ internal sealed class PrintEngine
     {
         ValidateFile(file);
         var segments = Segments.Group(options.Mode, options.Plan(file.PageCount));
-        var key = CacheKey(shop.ToString(), id, JobIntent(order, printerId, file, options));
+        var key = CacheKey(shop.ToString(), id, JobIntent(order, printerId, file, options), file);
         if (Paused || ledger.FindDocument(id) is not null) return "Unavailable";
         if (preparedCache.Contains(key)) return "Prepared";
         if (!await preparationSlot.WaitAsync(0, token).ConfigureAwait(false)) return "Busy";
+        if (!workspaces.Wait(0))
+        {
+            preparationSlot.Release();
+            return "Busy";
+        }
         var work = Path.Combine(workRoot, Guid.NewGuid().ToString("N"));
         try
         {
+            if (beforePreparation is not null) await beforePreparation(token).ConfigureAwait(false);
             if (new DriveInfo(Path.GetPathRoot(data)!).AvailableFreeSpace < 3L * 1024 * 1024 * 1024) return "Unavailable";
             var route = Discover().SingleOrDefault(candidate => candidate.Id == printerId);
             if (route is null || !route.Enabled || route.Maintenance || route.Queue.HasBlockingStatus) return "Unavailable";
@@ -183,23 +202,25 @@ internal sealed class PrintEngine
             await Download(file, path, until, deadline.Token).ConfigureAwait(false);
             var document = await DocumentPreparation.RunWorker(path, work, options, deadline.Token).ConfigureAwait(false);
             if (document.PageCount != file.PageCount) return "PageCountMismatch";
-            Preflight(route.Queue, segments, document, shopJob: true);
+            Preflight(route.Queue, segments, document);
             if (!deadline.IsCancellationRequested && preparedCache.Store(key, until, document, work)) return "Prepared";
             return "Unavailable";
         }
         finally
         {
             Cleanup(work);
+            workspaces.Release();
             preparationSlot.Release();
         }
     }
 
-    private static string CacheKey(string shop, Guid id, string intent) => $"{shop}/{id:D}/{intent}";
+    private static string CacheKey(string shop, Guid id, string intent, AuthorizedFile file) =>
+        $"{shop}/{id:D}/{intent}/{Hash(file.OriginUrl)}";
 
     public IReadOnlyList<PrinterRoute> Discover()
     {
         var local = settings();
-        var inventory = WindowsQueues.Discover();
+        var inventory = Inventory.Snapshot;
         return inventory.Where(NativePrint.IsPhysical).Select(queue => new PrinterRoute(
             Hash($"{queue.Name}\n{queue.Driver}\n{queue.Port}"), queue, local.ShopPrinters.Contains(queue.Name),
             local.InMaintenance(queue, inventory))).ToArray();
@@ -211,7 +232,7 @@ internal sealed class PrintEngine
         options.Mode.Validate();
         if (Paused || stopping.IsCancellationRequested) throw new InvalidOperationException("The local print station is paused.");
         var local = settings();
-        var inventory = WindowsQueues.Discover();
+        var inventory = Inventory.Snapshot;
         var destination = PrinterDestination.Resolve(target, local);
         if (ledger.HasDestinationHold(target, local, inventory)) throw new InvalidOperationException("Review the preceding uncertain job on this printer.");
         if (!NativePrint.IsPhysical(target) || local.InMaintenance(target, inventory) || target.HasBlockingStatus)
@@ -220,49 +241,56 @@ internal sealed class PrintEngine
         var context = new PrintJobContext(order, file?.Sha256 ?? approval?.Sha256, JsonSerializer.Serialize(options));
         lock (admission)
         {
+            if (stopping.IsCancellationRequested) throw new InvalidOperationException("The local print station is stopping.");
             if (active.Count >= 24 && ledger.FindDocument(id) is null)
                 throw new PrintQueueFullException();
+            var started = Stopwatch.GetTimestamp();
             var accepted = ledger.AcceptDocument(id, shop, target.Name, intent, context, destination);
+            BridgeTiming.Elapsed("durable-admission", started);
             if (accepted.Created)
             {
                 var cancellation = CancellationTokenSource.CreateLinkedTokenSource(stopping.Token);
                 active[id] = cancellation;
+                var ticket = orderOfSubmission.Reserve(destination);
+                // Enqueue workspace reservations in admission order. Later
+                // prepared documents cannot exhaust the budget ahead of an earlier one.
+                var workspace = workspaces.WaitAsync(cancellation.Token);
                 changed();
-                _ = Task.Run(() => Execute(accepted.Job, target, options, file, source, startBy, destination, approval, cancellation.Token));
+                _ = Task.Run(() => Execute(accepted.Job, target, options, file, source, startBy, destination,
+                    approval, ticket, workspace, cancellation.Token));
             }
             return accepted.Job;
         }
     }
 
     private async Task Execute(PrintJob job, WindowsQueue target, PrintOptions options, AuthorizedFile? file, string source, DateTimeOffset startBy,
-        string destination, LocalPrintApproval? approval, CancellationToken token)
+        string destination, LocalPrintApproval? approval, SubmissionOrder.Ticket order, Task reservation, CancellationToken token)
     {
         var id = Guid.Parse(job.Id);
         var work = Path.Combine(workRoot, id.ToString("N"));
         var entered = false;
+        var ownsWorkspace = false;
         IDisposable? lane = null;
         try
         {
-            lane = await lanes.Acquire(destination, token).ConfigureAwait(false);
+            await reservation.ConfigureAwait(false);
+            ownsWorkspace = true;
             if (Paused || DateTimeOffset.UtcNow >= startBy) throw new InvalidOperationException("The job is paused or its start authorization expired.");
-            var station = settings();
-            var inventory = WindowsQueues.Discover();
-            if (PrinterDestination.Resolve(target, station) != destination || ledger.HasDestinationHold(target, station, inventory))
-                throw new InvalidOperationException("Review the printer mapping or preceding uncertain job.");
             var drive = new DriveInfo(Path.GetPathRoot(data)!);
             if (drive.AvailableFreeSpace < 2L * 1024 * 1024 * 1024)
                 throw new InvalidOperationException("The print drive needs at least 2 GiB free for the reserve and rendered pages.");
-            var queue = Discover().SingleOrDefault(route => route.Queue.Name == target.Name && route.Queue.Driver == target.Driver &&
-                route.Queue.Port == target.Port);
-            if (queue is null || queue.Maintenance || queue.Queue.HasBlockingStatus || file is not null && !queue.Enabled)
-                throw new InvalidOperationException("The printer changed, is disabled, or reports a blocking fault.");
             job = ledger.UpdateDocument(job, "Preparing", "Preparing documents and checking printer settings.");
             changed();
             CreatePrivateWorkspace(work);
             PreparedDocument? document = null;
             if (file is not null)
             {
-                document = preparedCache.Take(CacheKey(job.Shop, id, job.Intent), work);
+                var cacheKey = CacheKey(job.Shop, id, job.Intent, file);
+                var cacheStart = Stopwatch.GetTimestamp();
+                if (preparedCache.Contains(cacheKey) && await CheckFileTicket(file, token).ConfigureAwait(false) &&
+                    DateTimeOffset.UtcNow < startBy)
+                    document = preparedCache.Take(cacheKey, work);
+                BridgeTiming.Elapsed(document is null ? "cache-miss" : "cache-hit", cacheStart);
                 if (document is null)
                 {
                     var local = Path.Combine(work, "document" + file.Extension);
@@ -277,14 +305,27 @@ internal sealed class PrintEngine
                 if (digest != approval.Sha256) throw new InvalidOperationException("This file changed. Check it again before printing.");
                 source = local;
             }
-            document ??= await DocumentPreparation.RunWorker(source, work, options, token).ConfigureAwait(false);
+            var renderStart = Stopwatch.GetTimestamp();
+            if (document is null)
+            {
+                document = await DocumentPreparation.RunWorker(source, work, options, token).ConfigureAwait(false);
+                BridgeTiming.Elapsed("render", renderStart);
+            }
             if (file is not null && file.PageCount != document.PageCount)
                 throw new InvalidOperationException("PAGE_COUNT_MISMATCH: The rendered page count differs from the approved order.");
             if (approval is not null && approval.PageCount != document.PageCount)
                 throw new InvalidOperationException("PAGE_COUNT_MISMATCH: The rendered page count changed. Check the local document again.");
             var segments = Segments.Group(options.Mode, options.Plan(document.PageCount));
             var prepared = document.Pages.ToDictionary(page => page.Number);
-            var modes = Preflight(queue.Queue, segments, document, shopJob: file is not null);
+            var waiting = Stopwatch.GetTimestamp();
+            await order.WaitAsync(token).ConfigureAwait(false);
+            lane = await lanes.Acquire(destination, token).ConfigureAwait(false);
+            BridgeTiming.Elapsed("destination-wait", waiting);
+            var inventory = Inventory.Snapshot;
+            var driverCheck = Stopwatch.GetTimestamp();
+            var current = RevalidateDestination();
+            var modes = Preflight(current, segments, document);
+            BridgeTiming.Elapsed("driver-validation", driverCheck);
             for (var index = 0; index < segments.Count; index++)
             {
                 var latest = settings();
@@ -307,11 +348,27 @@ internal sealed class PrintEngine
                     return new SpoolWorker.Side(page.Number, area.X, area.Y, area.Width, area.Height);
                 }).ToArray();
                 await SpoolWorker.Submit(work, ordinal, target.Name, driver, marker, segment.Mode.Ink, sides,
-                    () => { job = ledger.BeginSegment(job, ordinal, segment, marker); entered = true; changed(); },
-                    idFromWindows => ledger.RecordSegmentId(job, ordinal, idFromWindows), token).ConfigureAwait(false);
+                    () =>
+                    {
+                        lock (admission)
+                        {
+                            token.ThrowIfCancellationRequested();
+                            var effective = settings();
+                            if (Paused || DateTimeOffset.UtcNow >= startBy || PrinterDestination.Resolve(target, effective) != destination ||
+                                effective.InMaintenance(target, Inventory.Snapshot) ||
+                                file is not null && !effective.ShopPrinters.Contains(target.Name))
+                                throw new InvalidOperationException("The printer policy or authorization changed before submission.");
+                            job = ledger.BeginSegment(job, ordinal, segment, marker);
+                            entered = true;
+                        }
+                        changed();
+                    },
+                    idFromWindows => ledger.RecordSegmentId(job, ordinal, idFromWindows), token, current).ConfigureAwait(false);
                 ledger.FinishSegment(job, ordinal);
             }
+            var settlement = Stopwatch.GetTimestamp();
             ledger.UpdateDocument(job, "SentToWindows", "Windows accepted all segments. Physical output has no device confirmation.");
+            BridgeTiming.Elapsed("ledger-settlement", settlement);
         }
         catch (Exception failure)
         {
@@ -329,9 +386,47 @@ internal sealed class PrintEngine
         {
             Cleanup(work);
             lane?.Dispose();
+            order.Dispose();
+            if (ownsWorkspace) workspaces.Release();
             if (active.TryRemove(id, out var execution)) execution.Dispose();
             changed();
         }
+
+        WindowsQueue RevalidateDestination()
+        {
+            token.ThrowIfCancellationRequested();
+            var station = settings();
+            if (Paused || DateTimeOffset.UtcNow >= startBy || PrinterDestination.Resolve(target, station) != destination ||
+                station.InMaintenance(target, Inventory.Snapshot) || ledger.HasDestinationHold(target, station, Inventory.Snapshot) ||
+                file is not null && !station.ShopPrinters.Contains(target.Name))
+                throw new InvalidOperationException("The exact printer, printer policy, or authorization is no longer available.");
+            var actual = WindowsQueues.ReadQueue(target.Name);
+            if (actual.Name != target.Name || actual.Driver != target.Driver || actual.Port != target.Port ||
+                actual.HasBlockingStatus || !NativePrint.IsPhysical(actual))
+                throw new InvalidOperationException("The selected printer changed or reports a blocking fault.");
+            return actual;
+        }
+    }
+
+    private static async Task<bool> CheckFileTicket(AuthorizedFile file, CancellationToken token)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+        timeout.CancelAfter(TimeSpan.FromSeconds(5));
+        using var request = new HttpRequestMessage(HttpMethod.Head, file.OriginUrl);
+        try
+        {
+            using var response = await files.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token).ConfigureAwait(false);
+            return response.StatusCode == HttpStatusCode.OK && response.Content.Headers.ContentLength == file.Length;
+        }
+        catch (HttpRequestException) { return false; }
+        catch (OperationCanceledException) when (!token.IsCancellationRequested) { return false; }
+    }
+
+    public void Dispose()
+    {
+        lock (admission) stopping.Cancel();
+        Inventory.Dispose();
+        preparedCache.Dispose();
     }
 
     private static async Task<(string Path, string Sha256)> CopyLocalFile(string source, string work, LocalFileStamp expected, CancellationToken token)
@@ -349,13 +444,12 @@ internal sealed class PrintEngine
     }
 
     private Dictionary<PrintMode, (NativePrint.DriverMode, PhysicalAdjustment, PhysicalAdjustment)> Preflight(
-        WindowsQueue target, IReadOnlyList<PrintSegment> segments, PreparedDocument document, bool shopJob)
+        WindowsQueue target, IReadOnlyList<PrintSegment> segments, PreparedDocument document)
     {
         var prepared = document.Pages.ToDictionary(page => page.Number);
         var modes = new Dictionary<PrintMode, (NativePrint.DriverMode, PhysicalAdjustment, PhysicalAdjustment)>();
-        var revision = DriverProfiles.Read(target).Version;
-        if (shopJob && (revision == "Unavailable" || !ledger.HasReferenceVerification(target, revision)))
-            throw new InvalidOperationException("Verify a reference sheet for this printer and driver revision before routing shop jobs.");
+        var revision = settings().MediaCalibrations.Values.Any(profile => profile.Queue == target.Name &&
+            profile.Driver == target.Driver && profile.Port == target.Port) ? DriverProfiles.Read(target).Version : "Unavailable";
         foreach (var mode in segments.Select(segment => segment.Mode).Distinct())
         {
             var calibration = CalibrationFor(target, revision, mode);
@@ -432,6 +526,8 @@ internal sealed class PrintEngine
 
     private static async Task DownloadOnce(AuthorizedFile file, string destination, CancellationToken token)
     {
+        var transfer = Stopwatch.GetTimestamp();
+        BridgeTiming.Elapsed("download-start", transfer);
         using var response = await files.GetAsync(file.OriginUrl, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false);
         if (response.StatusCode is HttpStatusCode.RequestTimeout or HttpStatusCode.TooManyRequests || (int)response.StatusCode >= 500)
             response.EnsureSuccessStatusCode();
@@ -441,8 +537,11 @@ internal sealed class PrintEngine
         using var input = await response.Content.ReadAsStreamAsync(token).ConfigureAwait(false);
         using var output = new FileStream(destination, FileMode.CreateNew, FileAccess.Write, FileShare.None, 81920, FileOptions.Asynchronous);
         var bytes = await CopyBounded(input, output, file.Length, hash, token).ConfigureAwait(false);
+        BridgeTiming.Elapsed("download-finished", transfer);
+        var verification = Stopwatch.GetTimestamp();
         if (bytes != file.Length || Convert.ToHexStringLower(hash.GetHashAndReset()) != file.Sha256)
             throw new InvalidOperationException("The downloaded bytes do not match the approved document.");
+        BridgeTiming.Elapsed("hash-verified", verification);
     }
 
     private static async Task<long> CopyBounded(Stream input, Stream output, long max, IncrementalHash? hash, CancellationToken token)

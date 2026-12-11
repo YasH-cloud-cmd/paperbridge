@@ -546,18 +546,9 @@ public partial class MainWindow
     {
         if (!settingsAvailable || Printers.SelectedItem is not WindowsQueue queue || !NativePrint.IsPhysical(queue)) return;
         var routes = new HashSet<string>(settings.ShopPrinters, StringComparer.OrdinalIgnoreCase);
-        if (!routes.Remove(queue.Name))
-        {
-            if (!SameQueue(queue, selectedProfileQueue) || selectedProfile is not { Version: not "Unavailable" } profile ||
-                ledger?.HasReferenceVerification(queue, profile.Version) != true)
-            {
-                Notice.Text = "Print and confirm a reference sheet for this printer before enabling PaperPrint.";
-                return;
-            }
-            routes.Add(queue.Name);
-        }
+        if (!routes.Remove(queue.Name)) routes.Add(queue.Name);
         if (!SaveSettings(settings with { ShopPrinters = routes })) return;
-        Notice.Text = routes.Contains(queue.Name) ? "PaperPrint can route supported jobs to this verified printer." : "Shop access to this printer is disabled.";
+        Notice.Text = routes.Contains(queue.Name) ? "PaperPrint can request this printer. The Windows driver validates each job." : "Shop access to this printer is disabled.";
         UpdateSelectedPrinter();
         RefreshPrinters(this, e);
     }

@@ -16,31 +16,23 @@ namespace PaperBridge;
 
 public partial class MainWindow
 {
-    private readonly string settingsPath;
-    private volatile StationSettings settings = StationSettings.Empty();
-    private bool settingsAvailable;
+    private string settingsPath => station.SettingsPath;
+    private StationSettings settings { get => station.Settings; set => station.Settings = value; }
+    private bool settingsAvailable => station.SettingsAvailable;
     private IReadOnlyList<WindowsQueue> latestQueues = [];
-    private Task<IReadOnlyList<WindowsQueue>>? discovery;
     private Task<DriverProfile>? driverRead;
     private WindowsQueue? requestedProfile;
     private WindowsQueue? selectedProfileQueue;
     private DriverProfile? selectedProfile;
-    private int activeSessions;
+    private int activeSessions => station.Sessions;
     private readonly DispatcherTimer stationTimer = new() { Interval = TimeSpan.FromSeconds(30) };
     private string? ippSelected;
     private bool ippReading;
 
     private void InitializeStation()
     {
-        try
-        {
-            settings = StationSettings.Read(settingsPath);
-            settingsAvailable = true;
-        }
-        catch (Exception error) when (error is IOException or JsonException or UnauthorizedAccessException)
-        {
+        if (!settingsAvailable)
             Notice.Text = "Station settings could not be read. Printer management actions are unavailable.";
-        }
         Navigation.SelectedIndex = 0;
         try { StartWithWindows.IsChecked = StationStartup.Enabled; }
         catch (Exception error) when (error is SecurityException or UnauthorizedAccessException)
@@ -88,19 +80,6 @@ public partial class MainWindow
     }
 
     internal void CreateSampleForTest() => AddSample(this, new RoutedEventArgs());
-    internal void StartConfiguredListener()
-    {
-        automaticListener = true;
-        RefreshPrinters(this, new RoutedEventArgs());
-        StartDiagnostic(this, new RoutedEventArgs());
-    }
-
-    internal void RefreshAfterWake()
-    {
-        RefreshPrinters(this, new RoutedEventArgs());
-        if (automaticListener && host is null) StartDiagnostic(this, new RoutedEventArgs());
-    }
-
     internal void OpenShopDashboard() => Open(Loopback.Origin + "/shopkeeper");
 
     private void OpenDashboard(object sender, RoutedEventArgs e) => OpenShopDashboard();
@@ -139,14 +118,10 @@ public partial class MainWindow
         }
     }
 
-    private async Task<IReadOnlyList<WindowsQueue>> ReadQueues()
+    private Task<IReadOnlyList<WindowsQueue>> ReadQueues()
     {
-        if (discovery is null) discovery = Task.Run(WindowsQueues.Discover);
-        try { return await discovery.WaitAsync(TimeSpan.FromSeconds(4)); }
-        finally
-        {
-            if (discovery.IsCompleted) discovery = null;
-        }
+        printEngine?.Inventory.RequestRefresh(configurationChanged: false);
+        return Task.FromResult(printEngine?.Inventory.Snapshot ?? Array.Empty<WindowsQueue>());
     }
 
     private void UpdateQueueSummary()
@@ -162,10 +137,10 @@ public partial class MainWindow
     private void UpdateStationCondition()
     {
         var enabled = latestQueues.Where(queue => NativePrint.IsPhysical(queue) && settings.ShopPrinters.Contains(queue.Name)).ToArray();
-        StationCondition.Text = !settingsAvailable || ledger is null || pairing is not { IsPaired: true } || enabled.Length == 0 ||
+        StationCondition.Text = !settingsAvailable || ledger is null || !station.IsPaired || enabled.Length == 0 ||
             latestJobs.Any(job => job.State == "NeedsReview")
             ? "Action required"
-            : host is null || printEngine is not { Paused: false } ||
+            : !station.Listening || printEngine is not { Paused: false } ||
                 enabled.All(queue => DateTimeOffset.UtcNow - queue.Observed > TimeSpan.FromMinutes(2) ||
                     queue.HasBlockingStatus || settings.InMaintenance(queue, latestQueues))
                 ? "Printing temporarily unavailable" : "Everything operational";
@@ -251,7 +226,9 @@ public partial class MainWindow
         if (requestedProfile is not null && SameQueue(queue, requestedProfile) &&
             DateTimeOffset.UtcNow - requestedProfile.Observed < TimeSpan.FromSeconds(20)) return;
         requestedProfile = queue with { Observed = DateTimeOffset.UtcNow };
-        var query = Task.Run(() => DriverProfiles.Read(queue));
+        if (printEngine is null) return;
+        var id = PrintEngine.Hash($"{queue.Name}\n{queue.Driver}\n{queue.Port}");
+        var query = printEngine.Inventory.ReadProfile(id, queue, System.Threading.CancellationToken.None);
         driverRead = query;
         try
         {
@@ -472,15 +449,14 @@ public partial class MainWindow
         }
     }
 
-    private void ChangeSessions(int delta)
+    private void UpdateListenerStatus()
     {
-        activeSessions = Math.Max(0, activeSessions + delta);
         SessionSummary.Text = activeSessions == 0 ? "No authenticated sessions" : $"{activeSessions} authenticated browser {(activeSessions == 1 ? "session" : "sessions")}";
-        if (host is not null && pairing?.IsPaired == true)
-        {
-            ConnectionSummary.Text = activeSessions > 0 ? "Connected" : "Paired";
-            HostStatus.Text = activeSessions > 0 ? "An authenticated shop dashboard is connected." : "Listening. This installation is bound to a shop.";
-        }
+        ConnectionSummary.Text = activeSessions > 0 ? "Connected" : station.IsPaired ? "Paired" : "Pairing needed";
+        HostStatus.Text = station.Status;
+        StartButton.IsEnabled = !station.Listening;
+        StopButton.IsEnabled = PairButton.IsEnabled = station.Listening;
+        RemovePairButton.IsEnabled = !station.Listening && station.IsPaired;
         UpdateStationCondition();
     }
 
@@ -510,7 +486,7 @@ public partial class MainWindow
                 observedAtUtc = DateTimeOffset.UtcNow,
                 osVersion = Environment.OSVersion.Version.ToString(),
                 bridgeVersion = typeof(App).Assembly.GetName().Version?.ToString(),
-                sqliteVersion = ledger?.Version, listening = host is not null, authenticatedSessions = activeSessions,
+                sqliteVersion = ledger?.Version, listening = station.Listening, authenticatedSessions = activeSessions,
                 queueObservations = latestQueues.Select(queue => new { queue.Observed, queue.StatusFlags, queue.Jobs, queue.Source }),
                 calibrationProfiles = settings.MediaCalibrations.Count, maintenanceQueues = settings.Maintenance.Count
             }, new JsonSerializerOptions { WriteIndented = true });

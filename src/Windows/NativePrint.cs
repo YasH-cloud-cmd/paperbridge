@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using System.ComponentModel;
 using System.Drawing;
 using System.Drawing.Drawing2D;
@@ -203,6 +204,7 @@ internal static class NativePrint
         cancellationToken.ThrowIfCancellationRequested();
         var document = new DocInfo { Size = Marshal.SizeOf<DocInfo>(), Name = marker };
         entering();
+        var submission = Stopwatch.GetTimestamp();
         var id = StartDoc(dc.Handle, ref document);
         if (id <= 0) throw Failure("Windows did not confirm starting the print job.");
         try
@@ -221,6 +223,7 @@ internal static class NativePrint
                     graphics.Flush();
                 }
                 if (EndPage(dc.Handle) <= 0) throw Failure("Windows could not finish a page.");
+                if (side == 0) BridgeTiming.Elapsed("first-page-submitted", submission);
             }
             if (EndDoc(dc.Handle) <= 0) throw Failure("Windows did not confirm the end of the print job.");
             return id;
