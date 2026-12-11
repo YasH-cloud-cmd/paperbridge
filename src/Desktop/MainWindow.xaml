@@ -1,7 +1,7 @@
 <Window x:Class="PaperBridge.MainWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="PaperBridge" Icon="/PaperBridge;component/assets/paperbridge.png" Width="1130" Height="750" MinWidth="850" MinHeight="600"
+        Title="PaperBridge diagnostics" Icon="/PaperBridge;component/assets/paperbridge.png" Width="1130" Height="750" MinWidth="850" MinHeight="600"
         WindowStartupLocation="CenterScreen" FontFamily="Segoe UI" FontSize="14" Background="{StaticResource Paper}">
     <Grid Background="{StaticResource PaperGrid}">
         <Grid.ColumnDefinitions><ColumnDefinition Width="205"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
@@ -27,12 +27,12 @@
                          Background="Transparent" BorderThickness="0" FontSize="13" ScrollViewer.HorizontalScrollBarVisibility="Disabled"
                          AutomationProperties.Name="PaperBridge navigation">
                     <ListBoxItem Content="Print documents" Tag="5"/>
-                    <ListBoxItem Content="Printers" Tag="1"/>
-                    <ListBoxItem Content="Activity" Tag="6"/>
-                    <ListBoxItem Content="Overview" Tag="0"/>
+                    <ListBoxItem Content="Printer access" Tag="1"/>
+                    <ListBoxItem Content="Job evidence" Tag="6"/>
+                    <ListBoxItem Content="Overview" Tag="0" Visibility="Collapsed"/>
                     <ListBoxItem Content="Settings" Tag="4"/>
                     <ListBoxItem Content="Calibration" Tag="2" Visibility="Collapsed"/>
-                    <ListBoxItem Content="Recovery centre" Tag="3" Visibility="Collapsed"/>
+                    <ListBoxItem Content="Recovery" Tag="3"/>
                 </ListBox>
             </DockPanel>
         </Border>
@@ -139,6 +139,40 @@
                                 <StackPanel>
                                     <TextBlock x:Name="PrinterDetailName" Text="Select a printer" Style="{StaticResource CardTitle}"/>
                                     <TextBlock x:Name="PrinterDetail" Text="Choose a queue to see status, capabilities and source." Style="{StaticResource Muted}"/>
+                                    <Expander x:Name="PaperRoutingPanel" Header="Paper and trays for local files" Margin="0,12,0,0" IsEnabled="False">
+                                        <StackPanel Margin="0,8,0,0">
+                                            <TextBlock x:Name="PaperRoutingStatus" Style="{StaticResource Muted}" AutomationProperties.LiveSetting="Polite"/>
+                                            <ListBox x:Name="PaperRoutes" DisplayMemberPath="Label" MaxHeight="116" Margin="0,8,0,5"
+                                                     AutomationProperties.Name="Saved paper and tray mappings" SelectionChanged="OnPaperRouteSelected"/>
+                                            <WrapPanel>
+                                                <StackPanel Margin="0,0,10,8">
+                                                    <Label Content="_Paper size" Target="{Binding ElementName=RoutePaper}" Padding="0,0,0,3"/>
+                                                    <ComboBox x:Name="RoutePaper" Width="145" DisplayMemberPath="Name" SelectionChanged="OnRoutePaperChanged"/>
+                                                </StackPanel>
+                                                <StackPanel Margin="0,0,10,8">
+                                                    <Label Content="Windows _source" Target="{Binding ElementName=RouteTray}" Padding="0,0,0,3"/>
+                                                    <ComboBox x:Name="RouteTray" Width="230" DisplayMemberPath="Label"/>
+                                                </StackPanel>
+                                            </WrapPanel>
+                                            <WrapPanel x:Name="RouteCustom" Visibility="Collapsed">
+                                                <StackPanel Margin="0,0,10,8">
+                                                    <Label Content="Short edge (mm)" Target="{Binding ElementName=RouteWidth}" Padding="0,0,0,3"/>
+                                                    <TextBox x:Name="RouteWidth" Width="110" Padding="6"/>
+                                                </StackPanel>
+                                                <StackPanel Margin="0,0,10,8">
+                                                    <Label Content="Long edge (mm)" Target="{Binding ElementName=RouteHeight}" Padding="0,0,0,3"/>
+                                                    <TextBox x:Name="RouteHeight" Width="110" Padding="6"/>
+                                                </StackPanel>
+                                            </WrapPanel>
+                                            <WrapPanel>
+                                                <Button x:Name="SavePaperRoute" Content="Save tray mapping" Click="SaveTrayRoute"/>
+                                                <Button x:Name="RemovePaperRoute" Content="Remove selected mapping" Click="RemoveTrayRoute" IsEnabled="False"/>
+                                                <Button x:Name="MixedPaperButton" Content="Enable mixed PDF sizes" Click="ToggleMixedPaper" IsEnabled="False"/>
+                                            </WrapPanel>
+                                            <TextBlock x:Name="PaperRoutingIssue" Style="{StaticResource Muted}" AutomationProperties.LiveSetting="Polite"/>
+                                            <TextBlock Text="These settings apply to files printed from this PC. PaperPrint orders use the paper selected on the dashboard. For local mixed PDFs, load a separate source for each paper size." Style="{StaticResource Muted}" Margin="0,5,0,0"/>
+                                        </StackPanel>
+                                    </Expander>
                                     <Label Content="Physical alias group" Target="{Binding ElementName=PhysicalGroup}" Padding="0,12,0,4"/>
                                     <WrapPanel>
                                         <TextBox x:Name="PhysicalGroup" Width="180" Padding="6" Margin="0,0,8,8"/>
@@ -165,10 +199,9 @@
                             <Border Style="{StaticResource Panel}">
                                 <StackPanel>
                                     <TextBlock Text="Print a test target" Style="{StaticResource CardTitle}"/>
-                                    <TextBlock x:Name="CalibrationQueue" Text="Select a physical printer on the Print files page." Style="{StaticResource Muted}" Margin="0,0,0,9"/>
+                                    <TextBlock x:Name="CalibrationQueue" Text="Select a physical printer on the Print documents page." Style="{StaticResource Muted}" Margin="0,0,0,9"/>
                                     <TextBlock Text="Load the selected paper. After printing, check the reference sheet and record the result." Style="{StaticResource Muted}" Margin="0,0,0,10"/>
                                     <WrapPanel>
-                                        <Button Click="GoTo" Tag="5" Content="Choose print options"/>
                                         <Button x:Name="CalibrationButton" Click="PrintCalibrationTarget" Style="{StaticResource Primary}" Content="Print _test target" IsEnabled="False"/>
                                         <Button Click="GoTo" Tag="3" Content="Review test output"/>
                                     </WrapPanel>
@@ -285,7 +318,6 @@
                                     <TextBlock x:Name="StorageStatus" Style="{StaticResource Muted}" Margin="0,0,0,8"/>
                                     <CheckBox x:Name="StartWithWindows" Click="ChangeStartup" Content="Start Bridge when I sign in to Windows" Margin="0,0,0,12"/>
                                     <Button Click="ExportDiagnostics" Content="Export redacted diagnostics" HorizontalAlignment="Left"/>
-                                    <Button Click="OpenSimulation" Content="Open recovery simulator" HorizontalAlignment="Left"/>
                                 </StackPanel>
                             </Border>
                         </StackPanel>

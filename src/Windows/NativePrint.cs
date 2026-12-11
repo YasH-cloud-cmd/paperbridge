@@ -1,4 +1,6 @@
 using System;
+using System.Buffers.Binary;
+using System.Diagnostics;
 using System.ComponentModel;
 using System.Drawing;
 using System.Drawing.Drawing2D;
@@ -59,10 +61,15 @@ internal static class NativePrint
             CopyCount = 1, PageScalingFactor = 100
         };
         InputBin? bin = null;
-        if (mode.Tray is not null)
+        var hasNativeTray = WindowsPaperTray.TryReadKey(mode.Tray, out var trayId);
+        if (hasNativeTray && !DriverProfiles.ReadPaperTrays(printer).Any(tray => tray.Id == trayId))
+            throw new PrintValidationException("MEDIA_MISMATCH", "The configured Windows paper source is unavailable.");
+        if ((mode.Tray is null || hasNativeTray) && capabilities.InputBinCapability.Contains(InputBin.AutoSelect))
+            request.InputBin = InputBin.AutoSelect;
+        if (mode.Tray is not null && !hasNativeTray)
         {
             if (!Enum.TryParse<InputBin>(mode.Tray, out var selectedBin) || !capabilities.InputBinCapability.Contains(selectedBin))
-                throw new InvalidOperationException("Select a tray advertised by the chosen driver.");
+                throw new PrintValidationException("MEDIA_MISMATCH", "Select a tray advertised by the chosen driver.");
             request.InputBin = bin = selectedBin;
         }
         if (mode.DpiX is int dpiX && mode.DpiY is int dpiY)
@@ -78,7 +85,10 @@ internal static class NativePrint
         if (validation.ConflictStatus == ConflictStatus.ConflictResolved)
             throw new PrintValidationException("UNSUPPORTED_PRINT_COMBINATION", "Windows resolved a conflict in the requested printer settings.");
         using var converter = new PrintTicketConverter(printer.Name, PrintTicketConverter.MaxPrintSchemaVersion);
-        var devMode = ValidateDevMode(printer.Name, converter.ConvertPrintTicketToDevMode(result, BaseDevModeType.UserDefault, PrintTicketScope.JobScope));
+        var requestedDevice = converter.ConvertPrintTicketToDevMode(result, BaseDevModeType.UserDefault, PrintTicketScope.JobScope);
+        if (hasNativeTray) SetNativeTray(requestedDevice, trayId);
+        var devMode = ValidateDevMode(printer.Name, requestedDevice);
+        if (hasNativeTray) CheckNativeTray(devMode, trayId);
         var effective = converter.ConvertDevModeToPrintTicket(devMode, PrintTicketScope.JobScope);
         CheckTicket(effective, width, height, orientation, binding, ink);
         CheckAdvanced(effective, bin, mode.DpiX, mode.DpiY);
@@ -89,26 +99,51 @@ internal static class NativePrint
         catch (InvalidOperationException error) { throw new PrintValidationException("PAPER_SIZE_SUBSTITUTED", error.Message); }
         if (mode.DpiX is int x && mode.DpiY is int y && (geometry.DpiX != x || geometry.DpiY != y))
             throw new PrintValidationException("UNSUPPORTED_PRINT_COMBINATION", "The printer device context changed the requested DPI.");
-        return new DriverMode(devMode, geometry);
+        return new DriverMode(devMode, geometry, hasNativeTray ? trayId : null);
     }
 
     internal static PageMediaSize SelectPaper(PrintMode mode, System.Collections.Generic.IEnumerable<PageMediaSize> forms)
     {
-        var name = (mode.WidthUm, mode.HeightUm) switch
-        {
-            (297000, 420000) => "ISOA3", (210000, 297000) => "ISOA4", (148000, 210000) => "ISOA5",
-            (105000, 148000) => "ISOA6", (215900, 279400) => "NorthAmericaLetter",
-            (215900, 355600) => "NorthAmericaLegal", (279400, 431800) => "NorthAmericaTabloid", _ => null
-        };
+        var name = PaperDimensions.Standard.FirstOrDefault(form =>
+            form.Size == new PaperDimensions(mode.WidthUm, mode.HeightUm)).NativeForm;
         var width = mode.WidthMm * 96 / 25.4;
         var height = mode.HeightMm * 96 / 25.4;
         var matching = forms.Where(form => Exact(form, width, height)).ToArray();
-        if (name is null) return matching.FirstOrDefault(form => form.PageMediaSizeName.HasValue) ??
+        if (name is null or "NorthAmerica4x6") return matching.FirstOrDefault(form => form.PageMediaSizeName?.ToString() == name && name is not null) ??
+            matching.FirstOrDefault(form => form.PageMediaSizeName.HasValue) ??
             matching.FirstOrDefault() ?? new PageMediaSize(width, height);
         return matching.FirstOrDefault(form => form.PageMediaSizeName?.ToString() == name) ??
             matching.FirstOrDefault(form => form.PageMediaSizeName.HasValue &&
                 mode.WidthUm == 279400 && form.PageMediaSizeName.ToString() == "NorthAmerica11x17") ??
             throw new PrintValidationException("UNSUPPORTED_PRINT_COMBINATION", $"The driver does not advertise the required {name} form.");
+    }
+
+    // Fixed public offsets in DEVMODEW. Preserve the complete private driver buffer.
+    private const int DevModeSizeOffset = 68;
+    private const int DevModeFieldsOffset = 72;
+    private const int DevModeSourceOffset = 88;
+    private const uint DmDefaultSource = 0x200;
+
+    internal static void SetNativeTray(byte[] devMode, ushort tray)
+    {
+        var fields = ReadDevModeFields(devMode);
+        BinaryPrimitives.WriteUInt32LittleEndian(devMode.AsSpan(DevModeFieldsOffset), fields | DmDefaultSource);
+        BinaryPrimitives.WriteUInt16LittleEndian(devMode.AsSpan(DevModeSourceOffset), tray);
+    }
+
+    internal static void CheckNativeTray(byte[] devMode, ushort tray)
+    {
+        if ((ReadDevModeFields(devMode) & DmDefaultSource) == 0 ||
+            BinaryPrimitives.ReadUInt16LittleEndian(devMode.AsSpan(DevModeSourceOffset)) != tray)
+            throw new PrintValidationException("MEDIA_MISMATCH", "The driver did not preserve the configured Windows paper source.");
+    }
+
+    private static uint ReadDevModeFields(byte[] devMode)
+    {
+        const int minimum = DevModeSourceOffset + sizeof(ushort);
+        if (devMode.Length < minimum || BinaryPrimitives.ReadUInt16LittleEndian(devMode.AsSpan(DevModeSizeOffset)) < minimum)
+            throw new PrintValidationException("MEDIA_MISMATCH", "The driver returned no usable Windows paper-source settings.");
+        return BinaryPrimitives.ReadUInt32LittleEndian(devMode.AsSpan(DevModeFieldsOffset));
     }
 
     private static byte[] ValidateDevMode(string name, byte[] input)
@@ -193,16 +228,27 @@ internal static class NativePrint
         return new RectangleF((float)x, (float)y, (float)w, (float)h);
     }
 
-    internal sealed record DriverMode(byte[] DevMode, PrintGeometry Geometry);
+    internal sealed record DriverMode(byte[] DevMode, PrintGeometry Geometry, ushort? ExpectedTray = null);
 
     public static int Submit(string printer, DriverMode mode, string marker, Action entering,
         Action<int> started, int sideCount, Action<Graphics, int> draw, CancellationToken cancellationToken)
     {
-        using var dc = PrinterContext.Open(printer, mode.DevMode);
+        var devMode = mode.DevMode;
+        if (mode.ExpectedTray is ushort bin)
+        {
+            // Revalidate in the process that will call StartDoc. A change to any
+            // public or private settings invalidates the completed preflight.
+            devMode = ValidateDevMode(printer, devMode);
+            CheckNativeTray(devMode, bin);
+            if (!devMode.AsSpan().SequenceEqual(mode.DevMode))
+                throw new PrintValidationException("UNSUPPORTED_PRINT_COMBINATION", "The native driver settings changed after preflight.");
+        }
+        using var dc = PrinterContext.Open(printer, devMode);
         if (dc.Geometry != mode.Geometry) throw new InvalidOperationException("Printer geometry changed after preflight.");
         cancellationToken.ThrowIfCancellationRequested();
         var document = new DocInfo { Size = Marshal.SizeOf<DocInfo>(), Name = marker };
         entering();
+        var submission = Stopwatch.GetTimestamp();
         var id = StartDoc(dc.Handle, ref document);
         if (id <= 0) throw Failure("Windows did not confirm starting the print job.");
         try
@@ -221,6 +267,7 @@ internal static class NativePrint
                     graphics.Flush();
                 }
                 if (EndPage(dc.Handle) <= 0) throw Failure("Windows could not finish a page.");
+                if (side == 0) BridgeTiming.Elapsed("first-page-submitted", submission);
             }
             if (EndDoc(dc.Handle) <= 0) throw Failure("Windows did not confirm the end of the print job.");
             return id;

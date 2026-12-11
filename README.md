@@ -2,7 +2,7 @@
 
 <img src="assets/paperbridge.png" alt="PaperBridge icon" width="56" height="56">
 
-PaperBridge is the Windows companion app for PaperPrint. It prints local documents and accepts authorized jobs from the shop dashboard. PaperPrint owns orders, payment and private file storage. PaperBridge prepares files on the printer PC, validates print settings, submits to the Windows spooler and records the result.
+PaperBridge is the Windows companion app for PaperPrint. It accepts authorized jobs from the shop dashboard. PaperPrint owns orders, payment and private file storage. PaperBridge prepares files on the printer PC, validates print settings, submits to the Windows spooler and records the result.
 
 ## Add PaperBridge to the PaperPrint website
 
@@ -15,23 +15,13 @@ Use the [Lovable implementation guide](installer/SHOPKEEPER-README.md), [staged 
 
 The Lovable integration is staged. The live deployment needs the signer endpoint, dashboard wiring, order claims and real printer acceptance before rollout.
 
-## Try local printing before pairing
-
-Open `PaperBridge.exe` from the extracted local test folder. **Print documents** opens first. Local printing works without website setup, sign-in, or a shop-enabled printer.
-
-1. Choose **Add files** or drop documents on the **Files** card. Select one file to customize. You can add up to 24 files, at up to 100 MiB per file. The Print button submits the selected file.
-2. Choose paper, colour, sides, copies and pages. Open mixed page settings for per-page overrides, or advanced options for orientation, scaling, tray and resolution.
-3. Choose **Check file and printers**. Bridge renders a first-selected-page preview and reports the selected pages, sheets and blank duplex backs. This check works without a physical printer.
-4. Use the suggested printer or select another checked printer. The suggestion uses the current job settings and prefers a compatible queue with fewer jobs reported by Windows. Bridge validates the Windows driver configuration. Load the selected stock at the device before printing.
-5. Choose **Print selected file**, then check **Activity**. If no physical printers appear, use **Add a printer in Windows** and refresh the Printers screen. Bridge hides recognized virtual queues from both lists. The Windows queues themselves remain installed.
-
 ## Set up for shop operation
 
 Download the Windows x64 installer from the [latest GitHub release](https://github.com/YasH-cloud-cmd/paperbridge/releases/latest).
 
 Run `PaperBridge-Setup.exe` once under the designated Windows counter account. Setup installs the self-contained app to `%LOCALAPPDATA%\Programs\PaperPrint Bridge` and creates the **PaperBridge** Desktop shortcut. Select the sign-in checkbox to register the installed path for silent background startup. Closing the window leaves Bridge in the notification area. Exit Bridge from the notification area before installing an upgrade. Installation preserves the data directory, pairing, printer settings and SQLite records.
 
-Use **Settings** to generate a one-time pairing code. Bridge obtains a public P-256 signing key from `https://paperprint.app/api/public/bridge-signer` when needed. The PaperPrint server keeps the private key. Enter the code in the published dashboard and click **Connect Bridge**. The website pairing flow and public-key route ship in the staged overlay.
+Use **Get pairing code** in the status window. Enable the intended physical queues once under **Diagnostics → Printer access**. Choose the actual printer for each order on the website. Bridge obtains a public P-256 signing key from `https://paperprint.app/api/public/bridge-signer` when needed. The PaperPrint server keeps the private key. Enter the code in the published dashboard and click **Connect Bridge**. The website pairing flow and public-key route ship in the staged overlay.
 
 **SentToWindows** records spooler acceptance. For interrupted jobs, use **Recovery centre** to inspect original Windows job IDs and record the physical outcome. An interruption after submission intent holds the physical destination across its aliases and Bridge restarts.
 
@@ -59,11 +49,21 @@ Select A4, A3, A5, A6, Letter, Legal, Tabloid, 4 × 6 photo, or custom dimension
 
 The scheduler permits two active print destinations. Windows queue aliases with the same port share a lane. The overview reports live ledger totals, and the print queue can refresh evidence for its original Windows jobs.
 
+### Automatic paper and tray selection
+
+For dashboard orders, PaperPrint selects the Windows queue and authorizes the paper size, colour, duplex settings, pages and copies. The shopkeeper loads that stock in the selected printer. PaperBridge submits only to the authorized queue and asks Windows for automatic source selection when the driver offers it and the order leaves the source unspecified. Other drivers use the queue's configured source. A required setting changed or rejected by the driver blocks submission. Local tray maps and PDF page sizes do not change the paper requested for a dashboard order.
+
+For optional local mixed-size printing:
+
+1. Open **Diagnostics → Printer access**, select the physical queue and expand **Paper and trays for local files**.
+2. Map each paper size to the Windows source that holds it. For a custom form, enter the short and long edges in millimetres.
+3. Enable **Mixed PDF sizes** and use **Print documents → Check file and printers** to review paper, trays, sheets and blank duplex backs before printing.
+
+Mixed-size local printing uses the PDF MediaBox for stock and keeps page order, collated copies and duplex boundaries. Each size needs its own loaded source. Standalone custom jobs can be configured in **Print documents**. The existing PaperPrint dashboard orders use one stock size per document.
+
 ### Calibration and device information
 
-1. Select a printer in **Printers** and choose **Verify print output**. Set the intended stock and tray, then print a reference sheet. Duplex prints label the front and back.
-2. Check paper size, alignment and borders. Select **Looks correct** when reviewing the reference sheet. Enable the verified printer for the shop in **Printers**.
-3. Ordinary shop jobs use effective driver geometry. Existing saved corrections apply when their settings match. If placement needs adjustment, open **Precision adjustment** to record ruler measurements and offsets. A driver revision or port change requires new verification before shop printing.
+Ordinary shop jobs validate the effective Windows driver mode. Saved corrections apply only when the queue, driver, port, revision and mode match. Printer access diagnostics retain optional reference-sheet checks and precision correction.
 
 Printer discovery shows Windows reports with source and age. **Printers** can query a specific private LAN IPP/IPPS printer address for ready media, state reasons, and reported supply levels. Unknown supply fields and unreadable levels stay unavailable. USB vendor telemetry and SNMP are not part of this build. The app has no independently qualified device completion provider. For both local and shop jobs, **Confirmed** requires operator verification.
 
@@ -71,13 +71,13 @@ Printer discovery shows Windows reports with source and age. **Printers** can qu
 
 Bridge automatically listens at `ws://127.0.0.1:17171/bridge/v1`. It accepts `https://paperprint.app` and `https://paperprint.ink` with subprotocol `paperprint.bridge.v1`. **Settings** shows an authenticated connection, pairing status, or the fixed-port conflict and retry interval. Bridge becomes ready to authenticate when the operator first gets a pairing code and the published HTTPS signer route is available.
 
-Bridge caches the public signing key in its per-user data directory. Environment variables remain a portable development fallback. A locally generated two-minute code and a valid server grant bind the installation to the active shop. The [Lovable overlay](lovable-overlay) uses the existing Supabase authentication middleware. The engine verifies the SHA-256 and length of authorized files from the pinned HTTPS ticket route before rendering. Printer telemetry goes directly to the configured local printer. Preparation uses a temporary workspace protected by the Windows user's ACL. A separate preparation grant can retain up to 32 MiB of encrypted rendered pages in memory for up to five minutes. Only a matching print grant can create a print job.
+Bridge caches the public signing key in its per-user data directory. Environment variables remain a portable development fallback. A locally generated two-minute code and a valid server grant bind the installation to the active shop. The [Lovable overlay](lovable-overlay) uses the existing Supabase authentication middleware. The engine verifies the SHA-256 and length of authorized files from the pinned HTTPS ticket route before rendering. Printer telemetry goes directly to the configured local printer. Preparation uses a temporary workspace protected by the Windows user's ACL. Preparation can retain up to four encrypted entries of 32 MiB each with a total of 64 MiB, within the original lease. Only a matching print grant can create a print job.
 
 [The Bridge protocol](PROTOCOL.md) documents grants and signed receipts. The staged adapter adds dashboard connection monitoring, session renewal and a receipt reconciliation callback. Before cutover, wire the adapter into the authenticated dashboard and implement the backend approval claim, trusted digest capture and separate preparation grant issuance. At pinned revision `630f970099d1c842b0ec3192f1a0e3dd26656354`, the order status trigger overwrites new timeline metadata on status changes. A transactional claim must save its merged metadata in the same transaction and exclude internal metadata from the customer timeline.
 
 ### Verification and release scope
 
-See [release verification](REMEDIATION.md) for software checks and outstanding acceptance tests. Physical print compatibility, production Chrome permissions, and device-confirmed completion require a reference installation. This bundle is unsigned.
+See [candidate verification](docs/VERIFICATION_REPORT.md), [V1 compatibility](docs/COMPATIBILITY_REPORT.md) and [performance evidence](docs/PERFORMANCE_REPORT.md) for software checks and outstanding acceptance tests. Physical print compatibility, production Chrome permissions, and device-confirmed completion require a reference installation. This bundle is unsigned.
 
 Build the installer on Windows with the .NET 10 SDK and run the staged website tests with Node.js 22.18 or later:
 

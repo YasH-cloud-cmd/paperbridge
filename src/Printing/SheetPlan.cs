@@ -6,7 +6,7 @@ namespace PaperBridge;
 
 internal enum Ink { Mono, Colour }
 internal enum Binding { Simplex, LongEdge, ShortEdge }
-internal sealed record Page(int Number, Ink Ink, Binding Binding);
+internal sealed record Page(int Number, Ink Ink, Binding Binding, PrintMode? MediaMode = null);
 internal sealed record Sheet(int Copy, int Index, Page Front, Page? Back, int Run = 0)
 {
     public string Layout => Front.Binding == Binding.Simplex ? $"{Front.Number}" : $"{Front.Number}, {Back?.Number.ToString() ?? "blank"}";
@@ -35,7 +35,7 @@ internal static class SheetPlan
                 var run = runs[index];
                 Page? back = null;
                 if (front.Binding != Binding.Simplex && index + 1 < selected.Count && selected[index + 1].Binding == front.Binding &&
-                    run == runs[index + 1])
+                    run == runs[index + 1] && selected[index + 1].MediaMode == front.MediaMode)
                 {
                     back = selected[++index];
                     if (back.Ink != front.Ink)

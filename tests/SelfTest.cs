@@ -33,7 +33,7 @@ internal static class SelfTest
             VerifyUi(args);
             RunChecks().GetAwaiter().GetResult();
             File.WriteAllLines(path, new[] {
-                "PASS: Local file inspection and preview, physical-only printer candidate ranking, WPF navigation, PDF/JPEG/PNG/TXT preparation, website layout parity, named-form enforcement, print recovery ledger, Windows queue discovery and signed local WebSocket sessions."
+                "PASS: Local file inspection and preview, physical-only printer candidate ranking, WPF navigation, PDF/JPEG/PNG/TXT preparation, mixed PDF stock and tray planning, named-form and source substitution checks, print recovery ledger, Windows queue discovery and signed local WebSocket sessions."
             }.Concat(measurements));
             return 0;
         }
@@ -52,10 +52,27 @@ internal static class SelfTest
             BridgeSetup.WriteShortcut(folder.FullName, Environment.ProcessPath!);
             var shortcut = Path.Combine(folder.FullName, "PaperBridge.lnk");
             Check(File.Exists(shortcut) && new FileInfo(shortcut).Length > 0, "Create the installed app's Desktop shortcut");
-            var window = new MainWindow(folder.FullName);
-            Check(window.Views.SelectedIndex == 5, "Local document workspace is the initial desktop screen");
-            Check(window.PrintQueuePicker.Items.Count == 0 && !window.SubmitLocalButton.IsEnabled,
-                "The local workspace starts without a printer or authorized print");
+            using var station = new StationHost(folder.FullName, System.Windows.Threading.Dispatcher.CurrentDispatcher);
+            Check(Application.Current.MainWindow is null && station.Engine is not null, "Engine can initialize without constructing a window");
+            var status = new StatusWindow(station, () => {});
+            var statusSurface = (FrameworkElement)status.Content;
+            Check(statusSurface is System.Windows.Controls.StackPanel,
+                "Default desktop screen presents station status and pairing");
+            foreach (var dpi in new[] { 96, 144, 192 })
+            {
+                statusSurface.Measure(new System.Windows.Size(460, 300));
+                statusSurface.Arrange(new System.Windows.Rect(0, 0, 460, 300));
+                statusSurface.UpdateLayout();
+                var bitmap = new RenderTargetBitmap(460 * dpi / 96, 300 * dpi / 96, dpi, dpi, PixelFormats.Pbgra32);
+                bitmap.Render(statusSurface);
+                Check(bitmap.PixelWidth >= 460, $"Status window renders at {dpi * 100 / 96}%");
+            }
+            status.Close();
+            var window = new MainWindow(station);
+            Check(window.Navigation.Items.OfType<System.Windows.Controls.ListBoxItem>().Any(item =>
+                Equals(item.Tag, "5") && item.Visibility == Visibility.Visible), "Print documents is accessible from diagnostics");
+            window.ShowPage(4);
+            Check(window.Views.SelectedIndex == 4, "Diagnostics opens its connection and support view");
             var surface = (FrameworkElement)window.Content;
             var suite = Array.IndexOf(args, "--capture-suite");
             if (suite >= 0 && suite + 1 < args.Length)
@@ -120,6 +137,24 @@ internal static class SelfTest
         }
         Check(MainWindow.ListenerBackoff(1) == TimeSpan.FromSeconds(2) &&
             MainWindow.ListenerBackoff(int.MaxValue) == TimeSpan.FromSeconds(60), "Fixed port retry remains bounded");
+        var order = new SubmissionOrder();
+        using var first = order.Reserve("PORT:UTF8-α");
+        using var cancelled = order.Reserve("port:utf8-α");
+        using var last = order.Reserve("PORT:UTF8-α");
+        using var other = order.Reserve("PORT:USB002");
+        await first.WaitAsync(CancellationToken.None);
+        await other.WaitAsync(CancellationToken.None);
+        cancelled.Dispose();
+        var waiting = last.WaitAsync(CancellationToken.None);
+        Check(!waiting.IsCompleted, "Cancelled reservation cannot let a later alias overtake an active one");
+        first.Dispose();
+        await waiting.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+        foreach (var installed in WindowsQueues.Discover())
+        {
+            var details = WindowsQueues.ReadQueue(installed.Name);
+            Check(details.Name == installed.Name && details.Port == installed.Port && details.Driver == installed.Driver,
+                "Per-queue hydration preserves the V1 queue, driver and port tuple");
+        }
         var pages = Enumerable.Range(1, 5).Select(i => new Page(i, Ink.Mono, i <= 3 ? Binding.LongEdge : Binding.Simplex)).ToArray();
         var layout = SheetPlan.Build(5, pages, 2);
         Check(layout.Select(sheet => sheet.Layout).SequenceEqual(["1, 2", "3, blank", "4", "5", "1, 2", "3, blank", "4", "5"]), "Duplex grouping and collation");
@@ -184,7 +219,7 @@ internal static class SelfTest
                 !reopened.HasReferenceVerification(testQueue, "driver-v2") &&
                 !reopened.HasReferenceVerification(testQueue with { Port = "USB099" }, "driver-v1"),
                 "Reference verification is bound to the printer and driver revision");
-            var prepared = new PreparedCache();
+            using var prepared = new PreparedCache();
             var preparedFixture = new PreparedDocument(1, [new PreparedPage(1, 210, 297)]);
             var restoredFolder = Directory.CreateDirectory(Path.Combine(folder.FullName, "cache-restore"));
             File.WriteAllText(DocumentPreparation.PagePath(folder.FullName, 1), "fixture");
@@ -217,6 +252,7 @@ internal static class SelfTest
             var a4 = new System.Printing.PageMediaSize(System.Printing.PageMediaSizeName.ISOA4, 210 * dip, 297 * dip);
             var a3 = new System.Printing.PageMediaSize(System.Printing.PageMediaSizeName.ISOA3, 297 * dip, 420 * dip);
             var a3Request = mode with { WidthUm = 297000, HeightUm = 420000 };
+            CheckPaperRouting(folder.FullName, mode);
             Check(NativePrint.SelectPaper(a3Request, [a4, a3]).PageMediaSizeName == System.Printing.PageMediaSizeName.ISOA3,
                 "A3 takes precedence over the driver's first A4 form");
             MustThrow<PrintValidationException>(() => NativePrint.SelectPaper(a3Request, [a4]));
@@ -347,6 +383,81 @@ internal static class SelfTest
         }
     }
 
+    private static void CheckPaperRouting(string folder, PrintMode mode)
+    {
+        var sizes = new[] { new PaperDimensions(210000, 297000), new(297000, 420000), new(148000, 210000),
+            new(215900, 355600), new(182400, 256700) };
+        var routes = sizes.Select((size, i) => new PaperTrayRoute(size, new WindowsPaperTray((ushort)(256 + i), $"Tray {i + 1}"))).ToArray();
+        var policy = new PrinterPaperRouting("Driver", "Port", "0x1", true, routes);
+        var options = new PrintOptions(mode, 2, "");
+        var document = new PreparedDocument(6,
+        [
+            new(1, 210, 297, 210, 297), new(2, 420, 297, 420, 297), new(3, 420, 297, 420, 297),
+            new(4, 148, 210, 148, 210), new(5, 215.9, 355.6, 215.9, 355.6),
+            new(6, 182.399, 256.701, 182.399, 256.701)
+        ]);
+        var plan = PaperRouting.Plan(options, document, policy);
+        Check(plan.Count == 10 && plan.Take(5).Select(segment => segment.Mode.Tray).SequenceEqual(routes.Select(route => route.Tray.Key)) &&
+            plan.Take(5).Select(segment => segment.Mode.Orientation).SequenceEqual([PaperOrientation.Portrait, PaperOrientation.Landscape,
+                PaperOrientation.Portrait, PaperOrientation.Portrait, PaperOrientation.Portrait]) &&
+            plan.SelectMany(segment => segment.Sheets).Select(sheet => sheet.Layout).SequenceEqual(
+                ["1, blank", "2, 3", "4, blank", "5, blank", "6, blank", "1, blank", "2, 3", "4, blank", "5, blank", "6, blank"]),
+            "Mixed stock uses five verified source IDs, collates each copy and closes duplex sheets at a size change");
+        var summary = LocalPrintCheck.PageSummary(document, options, plan, policy);
+        Check(summary.Contains("10 sheets · 8 blank duplex backs") && summary.Contains("Legal · Tray 4"), "Local preflight reports actual mixed stock and tray");
+        var standard = PaperRouting.Plan(options, document, policy with { MixedPdf = false });
+        Check(standard.All(segment => segment.Mode.WidthUm == 210000 && segment.Mode.Tray == routes[0].Tray.Key),
+            "Opt-in is required to use PDF dimensions when printing from the desktop");
+        var onePage = new PreparedDocument(6, [document.Pages[1]]);
+        var fixedSize = PaperRouting.Plan(options with { Range = "2" }, onePage, policy);
+        Check(fixedSize.All(segment => segment.Mode.WidthUm == 210000 && segment.Mode.Tray == routes[0].Tray.Key),
+            "Only the selected pages participate in mixed-size detection");
+        var a3 = PaperRouting.Plan(options with { Mode = mode with { WidthUm = 297000, HeightUm = 420000 }, Range = "2" },
+            onePage, policy);
+        Check(a3.All(segment => segment.Mode.Tray == routes[1].Tray.Key), "A3 selects the A3 tray independently of the Windows default");
+        var custom = PaperRouting.Plan(options with { Mode = mode with { WidthUm = 182400, HeightUm = 256700 }, Range = "2" },
+            onePage, policy);
+        Check(custom.All(segment => segment.Mode.Tray == routes[^1].Tray.Key), "Explicit custom dimensions select their mapped source");
+        MustThrow<PrintValidationException>(() => PaperRouting.Plan(options, document, policy with { Routes = routes[..^1] }));
+        MustThrow<PrintValidationException>(() => PaperRouting.Plan(options, document,
+            policy with { Routes = [.. routes[..^1], routes[^1] with { Tray = routes[0].Tray }] }));
+        MustThrow<PrintValidationException>(() => PaperRouting.Plan(options with { Mode = mode with { Tray = "Manual" } }, document, policy));
+
+        foreach (var paper in sizes[..4])
+        {
+            var signedMode = mode with { WidthUm = paper.WidthUm, HeightUm = paper.HeightUm };
+            var signed = new PrintOptions(signedMode, 2, "2-5", "2-3", "2-4").PlanSegments(document.PageCount);
+            Check(signed.All(segment => segment.Mode.WidthUm == paper.WidthUm && segment.Mode.HeightUm == paper.HeightUm &&
+                    segment.Mode.Tray is null && segment.Mode.Orientation == PaperOrientation.Portrait &&
+                    segment.Mode.Scale == PageScale.Fit) &&
+                signed.Select(segment => (segment.Mode.Ink, segment.Mode.Binding)).SequenceEqual(
+                    [(Ink.Colour, Binding.LongEdge), (Ink.Mono, Binding.LongEdge), (Ink.Mono, Binding.Simplex),
+                     (Ink.Colour, Binding.LongEdge), (Ink.Mono, Binding.LongEdge), (Ink.Mono, Binding.Simplex)]) &&
+                signed.SelectMany(segment => segment.Sheets.Select(sheet => sheet.Layout)).SequenceEqual(
+                    ["2, 3", "4, blank", "5", "2, 3", "4, blank", "5"]),
+                $"Dashboard {paper.Label} keeps its requested stock, scale, colour, sides, page range and copies");
+        }
+
+        var settingsFile = Path.Combine(folder, "paper-routes.json");
+        var settings = StationSettings.Empty();
+        settings.PaperRouting.Add("Physical", policy);
+        settings.Save(settingsFile);
+        var saved = StationSettings.Read(settingsFile).PaperRouting["Physical"];
+        Check(saved.MixedPdf && saved.Routes.SequenceEqual(routes), "Mixed-size mappings persist across station restart");
+        File.WriteAllText(settingsFile, """{"Maintenance":[]}""");
+        Check(StationSettings.Read(settingsFile).PaperRouting.Count == 0, "Existing station settings use default routing");
+
+        var driverSettings = new byte[240];
+        BinaryPrimitives.WriteUInt16LittleEndian(driverSettings.AsSpan(68), 220);
+        driverSettings[^1] = 123;
+        NativePrint.SetNativeTray(driverSettings, 256);
+        NativePrint.CheckNativeTray(driverSettings, 256);
+        Check(driverSettings[^1] == 123, "Applying a native bin preserves private driver data");
+        MustThrow<PrintValidationException>(() => NativePrint.CheckNativeTray(driverSettings, 257));
+        driverSettings[73] = 0;
+        MustThrow<PrintValidationException>(() => NativePrint.CheckNativeTray(driverSettings, 256));
+    }
+
     private static async Task CheckRenderers(string folder, PrintMode mode)
     {
         var testYear = DateTimeOffset.UtcNow.Year;
@@ -362,23 +473,16 @@ internal static class SelfTest
             sample.Save(jpg, ImageFormat.Jpeg);
         }
         var pdf = Path.Combine(folder, "sample.pdf");
-        var contents = "%PDF-1.4\n";
-        var offsets = new List<int> { 0 };
-        var pdfObjects = new[] { "<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        WritePdf(pdf, ["<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
             "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 600] /Resources << >> /Contents 4 0 R >>",
-            "<< /Length 20 >>\nstream\n0 0 100 100 re f\n   \nendstream" };
-        foreach (var value in pdfObjects)
-        {
-            offsets.Add(contents.Length);
-            contents += $"{offsets.Count - 1} 0 obj\n{value}\nendobj\n";
-        }
-        var xref = contents.Length;
-        contents += $"xref\n0 {offsets.Count}\n0000000000 65535 f \n" +
-            string.Concat(offsets.Skip(1).Select(value => $"{value:D10} 00000 n \n")) +
-            $"trailer\n<< /Size {offsets.Count} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n";
-        File.WriteAllText(pdf, contents, Encoding.ASCII);
+            "<< /Length 20 >>\nstream\n0 0 100 100 re f\n   \nendstream"]);
+        var mixedPdf = Path.Combine(folder, "mixed.pdf");
+        WritePdf(mixedPdf, ["<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << >> /Contents 5 0 R >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 842 1191] /CropBox [20 20 600 800] /Rotate 90 /Resources << >> /Contents 5 0 R >>",
+            "<< /Length 20 >>\nstream\n0 0 100 100 re f\n   \nendstream"]);
 
-        var engine = new PrintEngine(new Ledger(folder), folder, StationSettings.Empty, () => {});
+        using var engine = new PrintEngine(new Ledger(folder), folder, StationSettings.Empty, () => {});
         foreach (var document in new[] { text, png, jpg, pdf })
         {
             var before = Stopwatch.GetTimestamp();
@@ -388,6 +492,27 @@ internal static class SelfTest
                 result.Approval.Sha256 == Convert.ToHexStringLower(SHA256.HashData(File.ReadAllBytes(document))),
                 $"Local check with no printer: {Path.GetExtension(document)}");
         }
+        var mixed = await engine.InspectLocal(mixedPdf, new PrintOptions(mode, 1, "")).ConfigureAwait(false);
+        var a3 = mixed.Document.Pages[1];
+        Check(mixed.Document.Pages.Select(PaperDimensions.FromPdf).SequenceEqual([new(210000, 297000), new(297000, 420000)]) &&
+            a3.StockWidthMm > a3.StockHeightMm && a3.WidthMm < a3.StockWidthMm,
+            $"Real PDF selects stock from the rotated MediaBox while rendering the CropBox ({a3})");
+    }
+
+    private static void WritePdf(string path, string[] pdfObjects)
+    {
+        var contents = "%PDF-1.4\n";
+        var offsets = new List<int> { 0 };
+        foreach (var value in pdfObjects)
+        {
+            offsets.Add(contents.Length);
+            contents += $"{offsets.Count - 1} 0 obj\n{value}\nendobj\n";
+        }
+        var xref = contents.Length;
+        contents += $"xref\n0 {offsets.Count}\n0000000000 65535 f \n" +
+            string.Concat(offsets.Skip(1).Select(value => $"{value:D10} 00000 n \n")) +
+            $"trailer\n<< /Size {offsets.Count} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n";
+        File.WriteAllText(path, contents, Encoding.ASCII);
     }
 
     private static async Task CheckPairing(string directory)
@@ -415,7 +540,7 @@ internal static class SelfTest
             var signing = new SigningCredentials(new ECDsaSecurityKey(key) { KeyId = "self-test" }, SecurityAlgorithms.EcdsaSha256);
             var handler = new JsonWebTokenHandler { SetDefaultTimesOnTokenCreation = false };
             var browserChallenge = Base64UrlEncoder.Encode(RandomNumberGenerator.GetBytes(32));
-            string Grant(string kind, string challenge, Guid boundShop, string origin = Loopback.Origin)
+            string Grant(string kind, string challenge, Guid boundShop, string origin = Loopback.Origin, Guid? preparationId = null)
             {
                 var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
                 var claims = new Dictionary<string, object>
@@ -429,6 +554,19 @@ internal static class SelfTest
                 {
                     claims["pairingHash"] = Base64UrlEncoder.Encode(SHA256.HashData(Encoding.UTF8.GetBytes(code.Value)));
                     claims["shopLabel"] = "Test Shop";
+                }
+                if (preparationId is { } attempt)
+                {
+                    claims.Remove("challenge");
+                    claims["attemptId"] = attempt;
+                    if (kind == "cancelPrint") return handler.CreateToken(JsonSerializer.Serialize(claims), signing);
+                    claims["orderId"] = Guid.NewGuid();
+                    claims["printerId"] = "fixture-unavailable";
+                    claims["prepareUntil"] = now + 120;
+                    claims["file"] = new { originUrl = $"{Loopback.Origin}/api/public/print-file/{new string('a', 64)}.pdf",
+                        extension = ".pdf", pageCount = 1, length = 1, sha256 = new string('b', 64) };
+                    claims["options"] = new { mode = new { widthUm = 210000, heightUm = 297000, orientation = "portrait",
+                        ink = "mono", binding = "simplex", scale = "fit" }, copies = 1, range = "" };
                 }
                 return handler.CreateToken(JsonSerializer.Serialize(claims), signing);
             }
@@ -458,7 +596,13 @@ internal static class SelfTest
             using var publicKey = ECDsa.Create();
             publicKey.ImportSubjectPublicKeyInfo(Base64UrlEncoder.DecodeBytes(reopened.PublicKey), out _);
             Check(publicKey.VerifyData(proof, Base64UrlEncoder.DecodeBytes(session.Proof), HashAlgorithmName.SHA256), "Installation signs browser challenge");
-            var webEngine = new PrintEngine(new Ledger(directory), directory, StationSettings.Empty, () => {});
+            var preparing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var finishPreparation = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var webEngine = new PrintEngine(new Ledger(directory), directory, StationSettings.Empty, () => {}, token =>
+            {
+                preparing.TrySetResult();
+                return finishPreparation.Task.WaitAsync(token);
+            });
             await using var host = await Loopback.Start(reopened, engine: webEngine, port: 0).ConfigureAwait(false);
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(12));
             using var socket = new ClientWebSocket();
@@ -480,6 +624,24 @@ internal static class SelfTest
             await Send("authenticate", new { grant = Grant("session", challenge, shop) }).ConfigureAwait(false);
             using var connected = await Receive().ConfigureAwait(false);
             Check(connected.RootElement.GetProperty("type").GetString() == "authenticated", "Paired shop connects over IPv4 loopback");
+            await Send("bridge.health", new { }).ConfigureAwait(false);
+            using var health = await Receive().ConfigureAwait(false);
+            Check(health.RootElement.GetProperty("type").GetString() == "bridge.health" &&
+                health.RootElement.GetProperty("body").GetProperty("local").GetBoolean(), "V1 health envelope");
+            var receiptId = Guid.NewGuid();
+            new Ledger(directory).AcceptDocument(receiptId, shop.ToString(), "Fixture queue", "fixture");
+            await Send("jobs.get", new { attemptId = receiptId }).ConfigureAwait(false);
+            using var status = await Receive().ConfigureAwait(false);
+            var signed = status.RootElement.GetProperty("body").GetProperty("signedReceipt").GetString()!.Split('.');
+            var receiptBytes = Base64UrlEncoder.DecodeBytes(signed[0]);
+            Check(publicKey.VerifyData(receiptBytes, Base64UrlEncoder.DecodeBytes(signed[1]), HashAlgorithmName.SHA256),
+                "V1 status contains a verifiable receipt from the pinned installation");
+            using var receipt = JsonDocument.Parse(receiptBytes);
+            Check(receipt.RootElement.GetProperty("attemptId").GetGuid() == receiptId &&
+                receipt.RootElement.GetProperty("state").GetString() == "Accepted", "V1 receipt binds the attempt and state");
+            await Send("jobs.cancel", new { grant = "unsigned-command" }).ConfigureAwait(false);
+            using var cancelFailure = await Receive().ConfigureAwait(false);
+            Check(cancelFailure.RootElement.GetProperty("body").GetProperty("code").GetString() == "AUTH_REQUIRED", "V1 cancel requires a signed grant");
             await Send("printers.list", new { }).ConfigureAwait(false);
             using var printers = await Receive().ConfigureAwait(false);
             Check(printers.RootElement.GetProperty("body").GetProperty("printers").ValueKind == JsonValueKind.Array,
@@ -492,6 +654,26 @@ internal static class SelfTest
             using var wrongGrant = await Receive().ConfigureAwait(false);
             Check(wrongGrant.RootElement.GetProperty("body").GetProperty("code").GetString() == "AUTH_REQUIRED",
                 "A signed preparation grant cannot enter the print path");
+            var pendingId = Guid.NewGuid();
+            await Send("jobs.prepare", new { grant = Grant("prepare", challenge, shop, preparationId: pendingId) }).ConfigureAwait(false);
+            try
+            {
+                await preparing.Task.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+                await Send("bridge.health", new {}).ConfigureAwait(false);
+                using var whilePreparing = await Receive().ConfigureAwait(false);
+                Check(whilePreparing.RootElement.GetProperty("type").GetString() == "bridge.health",
+                    "Health responds while an authenticated prepare request waits");
+                Check(webEngine.Find(pendingId) is null, "Preparation does not register a durable print attempt");
+                await Send("jobs.cancel", new { grant = Grant("cancelPrint", challenge, shop, preparationId: pendingId) }).ConfigureAwait(false);
+                using var preparationCancel = await Receive().ConfigureAwait(false);
+                Check(preparationCancel.RootElement.GetProperty("body").GetProperty("code").GetString() == "JOB_UNAVAILABLE",
+                    "V1 cancel does not invent a print attempt for preparation-only work");
+            }
+            finally { finishPreparation.TrySetResult(); }
+            using var preparedStatus = await Receive().ConfigureAwait(false);
+            Check(preparedStatus.RootElement.GetProperty("type").GetString() == "jobs.prepare" &&
+                preparedStatus.RootElement.GetProperty("body").GetProperty("state").GetString() == "Unavailable",
+                "V1 preparation preserves its envelope and missing-printer meaning");
             await socket.CloseAsync(WebSocketCloseStatus.NormalClosure, null, timeout.Token).ConfigureAwait(false);
             await host.StopAsync(timeout.Token).ConfigureAwait(false);
         }

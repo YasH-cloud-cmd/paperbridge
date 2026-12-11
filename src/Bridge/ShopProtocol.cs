@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using System.Linq;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -21,7 +22,7 @@ internal static class ShopProtocol
     internal sealed record Reply(string Type, object Body);
 
     public static async Task<Reply> Handle(string type, System.Text.Json.JsonElement body, Pairing pairing, Pairing.Session session,
-        PrintEngine? engine, CancellationToken token)
+        PrintEngine? engine, CancellationToken token, bool preparationAllowed = true)
     {
         if (!pairing.IsCurrent(session)) return Fail("AUTH_REQUIRED", "Authenticate again to continue.");
         if (engine is null) return Fail("PRINT_ENGINE_OFFLINE", "The local print ledger is unavailable.");
@@ -32,7 +33,7 @@ internal static class ShopProtocol
                 case "bridge.health":
                     return new("bridge.health", new { local = true, pause = engine.Paused, documentExtensions = DocumentPreparation.AcceptedExtensions });
                 case "printers.list":
-                    var printers = await Task.Run(engine.Discover, token).WaitAsync(TimeSpan.FromSeconds(7), token).ConfigureAwait(false);
+                    var printers = engine.Discover();
                     return new("printers.list", new { printers = printers.Take(100).Select(printer => new {
                         printerId = printer.Id, label = printer.Queue.Name, enabled = printer.Enabled, maintenance = printer.Maintenance,
                         status = printer.Queue.Status, blocking = printer.Queue.HasBlockingStatus, source = printer.Queue.Source,
@@ -41,17 +42,13 @@ internal static class ShopProtocol
                 case "printers.capabilities":
                     if (!body.TryGetProperty("printerId", out var printerId) || printerId.ValueKind != JsonValueKind.String)
                         return Fail("INVALID_REQUEST", "A printer id is required.");
-                    var capabilities = await Task.Run(() =>
-                    {
-                        var route = engine.Discover().SingleOrDefault(candidate => candidate.Id == printerId.GetString());
-                        if (route is null) return null;
-                        var observed = DriverProfiles.Read(route.Queue);
-                        return new { printerId = route.Id, route.Enabled, route.Maintenance, observed.Forms, observed.Trays, observed.Colours,
+                    var route = engine.Discover().SingleOrDefault(candidate => candidate.Id == printerId.GetString());
+                    if (route is null) return Fail("PRINTER_UNAVAILABLE", "The requested queue is unavailable.");
+                    var observed = await engine.Inventory.ReadProfile(route.Id, route.Queue, token).ConfigureAwait(false);
+                    return new("printers.capabilities", new { printerId = route.Id, route.Enabled, route.Maintenance, observed.Forms, observed.Trays, observed.Colours,
                             observed.Sides, observed.Resolution, observed.PaperForms, driverVersion = observed.Version, observed.Observed, source = "Windows driver",
                             qualifiedModes = engine.VerifiedModes(route.Queue, observed.Version),
-                            lastDeviceReport = engine.DeviceStatus(route.Queue.Name) };
-                    }, token).WaitAsync(TimeSpan.FromSeconds(8), token).ConfigureAwait(false);
-                    return capabilities is null ? Fail("PRINTER_UNAVAILABLE", "The requested queue is unavailable.") : new("printers.capabilities", capabilities);
+                            lastDeviceReport = engine.DeviceStatus(route.Queue.Name) });
                 case "jobs.get":
                     if (!body.TryGetProperty("attemptId", out var requested) || !requested.TryGetGuid(out var attemptId))
                         return Fail("INVALID_REQUEST", "An attempt id is required.");
@@ -60,7 +57,7 @@ internal static class ShopProtocol
                 case "jobs.submit":
                 case "jobs.prepare":
                 case "jobs.cancel":
-                    return await Execute(type, body, pairing, session, engine, token).ConfigureAwait(false);
+                    return await Execute(type, body, pairing, session, engine, token, preparationAllowed).ConfigureAwait(false);
                 default:
                     return Fail("INVALID_REQUEST", "This Bridge command is unsupported.");
             }
@@ -77,15 +74,18 @@ internal static class ShopProtocol
     }
 
     private static async Task<Reply> Execute(string type, JsonElement body, Pairing pairing, Pairing.Session session, PrintEngine engine,
-        CancellationToken token)
+        CancellationToken token, bool preparationAllowed)
     {
         if (!body.EnumerateObject().Select(field => field.Name).SequenceEqual(["grant"]) || body.GetProperty("grant").ValueKind != JsonValueKind.String)
             return Fail("INVALID_REQUEST", "A single typed print grant is required.");
         var cancel = type == "jobs.cancel";
         var prepare = type == "jobs.prepare";
         var lease = prepare ? "prepareUntil" : "startBy";
+        var verificationStart = Stopwatch.GetTimestamp();
         using var signed = await pairing.VerifyJobToken(body.GetProperty("grant").GetString()!, session,
             cancel ? "cancelPrint" : prepare ? "prepare" : "print").ConfigureAwait(false);
+        BridgeTiming.Elapsed("verify-authorization", verificationStart);
+        token.ThrowIfCancellationRequested();
         if (signed is null) return Fail("AUTH_REQUIRED", "A valid shop print grant is required.");
         var payload = signed.RootElement;
         var fields = cancel ? common : [.. common, "printerId", "orderId", "file", "options", lease];
@@ -110,6 +110,7 @@ internal static class ShopProtocol
         var printer = payload.GetProperty("printerId").GetString()!;
         if (prepare)
         {
+            if (!preparationAllowed) return new("jobs.prepare", new { attemptId = id, state = "Busy" });
             try
             {
                 var state = await Task.Run(() => engine.PrepareShop(id, session.Shop, order.ToString(), printer,
@@ -125,8 +126,11 @@ internal static class ShopProtocol
                 return Fail("PREPARATION_UNAVAILABLE", "The local document could not be prepared.");
             }
         }
-        var job = await Task.Run(() => engine.QueueShop(id, session.Shop, order.ToString(), printer,
-            file, options, DateTimeOffset.FromUnixTimeSeconds(until)), token).ConfigureAwait(false);
+        var job = await Task.Run(() =>
+        {
+            token.ThrowIfCancellationRequested();
+            return engine.QueueShop(id, session.Shop, order.ToString(), printer, file, options, DateTimeOffset.FromUnixTimeSeconds(until));
+        }, token).ConfigureAwait(false);
         return Status("jobs.accepted", job, engine, pairing);
     }
 

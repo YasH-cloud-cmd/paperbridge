@@ -16,14 +16,15 @@ internal static class SpoolWorker
 {
     internal sealed record Side(int Page, float X, float Y, float Width, float Height);
     private sealed record Request(string Source, string Printer, NativePrint.DriverMode Mode, string Marker,
-        Ink Ink, IReadOnlyList<Side?> Sides);
+        Ink Ink, IReadOnlyList<Side?> Sides, string? ExpectedDriver, string? ExpectedPort);
 
     public static async Task Submit(string source, int ordinal, string printer, NativePrint.DriverMode driver,
-        string marker, Ink ink, IReadOnlyList<Side?> sides, Action entering, Action<int> started, CancellationToken token)
+        string marker, Ink ink, IReadOnlyList<Side?> sides, Action entering, Action<int> started, CancellationToken token,
+        WindowsQueue? expected = null)
     {
         var work = Path.Combine(source, $"segment-{ordinal:D4}");
         Directory.CreateDirectory(work);
-        var job = new Request(source, printer, driver, marker, ink, sides);
+        var job = new Request(source, printer, driver, marker, ink, sides, expected?.Driver, expected?.Port);
         File.WriteAllBytes(Path.Combine(work, "spool.json"), JsonSerializer.SerializeToUtf8Bytes(job));
         var exe = Environment.ProcessPath ?? throw new InvalidOperationException("Unknown Bridge executable path.");
         var start = new ProcessStartInfo(exe) { UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = work };
@@ -37,15 +38,22 @@ internal static class SpoolWorker
             deadline.CancelAfter(TimeSpan.FromMinutes(8));
             Mark(work, "ready");
             await Wait(work, "intent", process, deadline.Token).ConfigureAwait(false);
+            deadline.Token.ThrowIfCancellationRequested();
+            var intent = Stopwatch.GetTimestamp();
             entering();
+            BridgeTiming.Elapsed("submission-intent", intent);
             Mark(work, "start");
             await Wait(work, "id", process, deadline.Token).ConfigureAwait(false);
+            BridgeTiming.Elapsed("startdoc-return", intent);
             if (!int.TryParse(File.ReadAllText(Path.Combine(work, "id")), NumberStyles.None, CultureInfo.InvariantCulture, out var windowsId) || windowsId <= 0)
                 throw new InvalidOperationException("Windows returned an invalid spool identifier.");
+            var persistence = Stopwatch.GetTimestamp();
             started(windowsId);
+            BridgeTiming.Elapsed("spool-id-persisted", persistence);
             Mark(work, "recorded");
             await process.WaitForExitAsync(deadline.Token).ConfigureAwait(false);
             VerifyExit(process, work);
+            BridgeTiming.Elapsed("enddoc-observed", intent);
         }
         catch (Exception error)
         {
@@ -70,6 +78,13 @@ internal static class SpoolWorker
             await Wait(work, "ready", null, deadline.Token).ConfigureAwait(false);
             var request = JsonSerializer.Deserialize<Request>(File.ReadAllBytes(Path.Combine(work, "spool.json"))) ??
                 throw new InvalidOperationException("Missing local spool parameters.");
+            if (request.ExpectedDriver is not null)
+            {
+                var selected = WindowsQueues.ReadQueue(request.Printer);
+                if (selected.Name != request.Printer || selected.Driver != request.ExpectedDriver ||
+                    selected.Port != request.ExpectedPort || selected.HasBlockingStatus)
+                    throw new InvalidOperationException("The authorized Windows queue changed before submission.");
+            }
             // Paths are generated in the private workspace by the coordinator.
             _ = NativePrint.Submit(request.Printer, request.Mode, request.Marker,
                 () =>

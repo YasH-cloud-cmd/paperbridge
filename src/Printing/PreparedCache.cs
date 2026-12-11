@@ -1,30 +1,42 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 
 namespace PaperBridge;
 
-internal sealed class PreparedCache
+internal sealed class PreparedCache : IDisposable
 {
     private const long MaxBytes = 32 * 1024 * 1024;
+    private const long TotalBytes = 64 * 1024 * 1024;
+    private const int MaxEntries = 4;
     private readonly object gate = new();
-    private Entry? entry;
+    private readonly LinkedList<Entry> entries = new();
     private readonly Timer expiry;
+    private bool disposed;
 
     internal PreparedCache() => expiry = new Timer(_ =>
     {
         lock (gate)
-            if (entry?.Until <= DateTimeOffset.UtcNow) entry = null;
+            RemoveExpired();
     }, null, TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(10));
 
-    private sealed record Entry(string Key, DateTimeOffset Until, PreparedDocument Document, Dictionary<int, byte[]> Pages);
+    private sealed record Entry(string Key, DateTimeOffset Until, PreparedDocument Document, Dictionary<int, byte[]> Pages, long Bytes);
 
     public bool Contains(string key)
     {
-        lock (gate) return entry?.Key == key && entry.Until > DateTimeOffset.UtcNow;
+        lock (gate)
+        {
+            RemoveExpired();
+            var entry = entries.FirstOrDefault(candidate => candidate.Key == key);
+            if (entry is null) return false;
+            entries.Remove(entry);
+            entries.AddLast(entry);
+            return true;
+        }
     }
 
     public bool Store(string key, DateTimeOffset until, PreparedDocument document, string workspace)
@@ -47,20 +59,26 @@ internal sealed class PreparedCache
         }
         lock (gate)
         {
-            if (until <= DateTimeOffset.UtcNow) return false;
-            entry = new Entry(key, until, document, pages);
+            if (disposed || until <= DateTimeOffset.UtcNow) return false;
+            RemoveExpired();
+            var existing = entries.FirstOrDefault(candidate => candidate.Key == key);
+            if (existing is not null) entries.Remove(existing);
+            while (entries.Count >= MaxEntries || entries.Sum(entry => entry.Bytes) + total > TotalBytes)
+                entries.RemoveFirst();
+            entries.AddLast(new Entry(key, until, document, pages, total));
             return true;
         }
     }
 
     public PreparedDocument? Take(string key, string workspace)
     {
-        Entry saved;
+        Entry? saved;
         lock (gate)
         {
-            if (entry?.Key != key || entry.Until <= DateTimeOffset.UtcNow) return null;
-            saved = entry;
-            entry = null;
+            RemoveExpired();
+            saved = entries.FirstOrDefault(candidate => candidate.Key == key);
+            if (saved is null) return null;
+            entries.Remove(saved);
         }
         foreach (var (number, bytes) in saved.Pages)
         {
@@ -69,6 +87,27 @@ internal sealed class PreparedCache
             finally { CryptographicOperations.ZeroMemory(plain); }
         }
         return saved.Document;
+    }
+
+    private void RemoveExpired()
+    {
+        var now = DateTimeOffset.UtcNow;
+        for (var node = entries.First; node is not null;)
+        {
+            var next = node.Next;
+            if (node.Value.Until <= now) entries.Remove(node);
+            node = next;
+        }
+    }
+
+    public void Dispose()
+    {
+        lock (gate)
+        {
+            disposed = true;
+            entries.Clear();
+        }
+        expiry.Dispose();
     }
 
     private static byte[] Context(string key, int page) => Encoding.UTF8.GetBytes(FormattableString.Invariant($"PaperPrint prepared v1/{key}/{page}"));

@@ -13,6 +13,7 @@ internal sealed record StationSettings(HashSet<string> Maintenance)
     public Dictionary<string, string> LocalPrinterAddresses { get; init; } = new(StringComparer.OrdinalIgnoreCase);
     public Dictionary<string, string> PrinterGroups { get; init; } = new(StringComparer.OrdinalIgnoreCase);
     public HashSet<string> MaintenanceDestinations { get; init; } = new(StringComparer.OrdinalIgnoreCase);
+    public Dictionary<string, PrinterPaperRouting> PaperRouting { get; init; } = new(StringComparer.OrdinalIgnoreCase);
 
     public bool InMaintenance(WindowsQueue queue, IEnumerable<WindowsQueue> inventory)
     {

@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Net;
@@ -58,8 +59,12 @@ internal static class Loopback
 
         using var socket = await context.WebSockets.AcceptWebSocketAsync(new WebSocketAcceptContext { SubProtocol = Protocol, DangerousEnableCompression = false });
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(context.RequestAborted);
+        var sessionToken = timeout.Token;
         timeout.CancelAfter(TimeSpan.FromSeconds(10));
         var authenticated = false;
+        var sends = new SemaphoreSlim(1);
+        Task? preparation = null;
+        Task? capabilityRead = null;
         try
         {
             var challenge = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
@@ -98,25 +103,65 @@ internal static class Loopback
             sessionChanged?.Invoke(1);
             while (!timeout.IsCancellationRequested)
             {
-                using var next = await Read(socket, timeout.Token);
+                using var next = await Read(socket, timeout.Token, sends);
                 if (next is null) return;
                 if (!ValidEnvelope(next.RootElement, out requestId)) throw new JsonException("Invalid envelope");
-                var reply = await ShopProtocol.Handle(next.RootElement.GetProperty("type").GetString()!, next.RootElement.GetProperty("body"),
-                    pairing!, session, engine, timeout.Token).ConfigureAwait(false);
-                await Send(socket, new { v = 1, type = reply.Type, requestId, body = reply.Body }, timeout.Token);
+                var type = next.RootElement.GetProperty("type").GetString()!;
+                var commandBody = next.RootElement.GetProperty("body");
+                if (type == "jobs.prepare" && preparation is not { IsCompleted: false })
+                    preparation = Dispatch(type, requestId, commandBody.Clone());
+                else if (type == "printers.capabilities" && capabilityRead is not { IsCompleted: false })
+                    capabilityRead = Dispatch(type, requestId, commandBody.Clone());
+                else if (type == "jobs.prepare")
+                    await Dispatch(type, requestId, commandBody, preparationAllowed: false).ConfigureAwait(false);
+                else if (type == "printers.capabilities")
+                    await Reply(requestId, new("error", new { code = "PRINTER_TIMEOUT", retryClass = "operator",
+                        details = "Windows has not reported the printer yet." })).ConfigureAwait(false);
+                else
+                    await Dispatch(type, requestId, commandBody).ConfigureAwait(false);
+            }
+
+            async Task Dispatch(string type, Guid id, JsonElement body, bool preparationAllowed = true)
+            {
+                try
+                {
+                    var received = Stopwatch.GetTimestamp();
+                    var reply = await ShopProtocol.Handle(type, body, pairing!, session, engine, sessionToken, preparationAllowed).ConfigureAwait(false);
+                    BridgeTiming.Elapsed("command", received);
+                    await Reply(id, reply).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) { }
+                catch (WebSocketException) when (!sessionToken.IsCancellationRequested) { socket.Abort(); }
+                catch (WebSocketException) { }
+                catch (Exception) { if (!sessionToken.IsCancellationRequested) socket.Abort(); }
+            }
+
+            async Task Reply(Guid id, ShopProtocol.Reply reply)
+            {
+                await sends.WaitAsync(sessionToken).ConfigureAwait(false);
+                try { await Send(socket, new { v = 1, type = reply.Type, requestId = id, body = reply.Body }, sessionToken); }
+                finally { sends.Release(); }
             }
         }
         catch (JsonException)
         {
-            if (socket.State == WebSocketState.Open)
-                await socket.CloseOutputAsync(WebSocketCloseStatus.InvalidPayloadData, "Invalid JSON envelope", timeout.Token);
+            await CloseOutput(socket, WebSocketCloseStatus.InvalidPayloadData, "Invalid JSON envelope", timeout.Token, sends);
         }
         catch (OperationCanceledException) { socket.Abort(); }
         catch (WebSocketException) { socket.Abort(); }
-        finally { if (authenticated) sessionChanged?.Invoke(-1); }
+        finally
+        {
+            timeout.Cancel();
+            var pending = Task.WhenAll(preparation ?? Task.CompletedTask, capabilityRead ?? Task.CompletedTask);
+            // A driver call may still be unwinding after the socket goes away.
+            // The dispatch catches all failures and its cancellation prevents a late send.
+            try { await pending.WaitAsync(TimeSpan.FromSeconds(1)); }
+            catch (TimeoutException) { }
+            if (authenticated) sessionChanged?.Invoke(-1);
+        }
     }
 
-    private static async Task<JsonDocument?> Read(WebSocket socket, CancellationToken token)
+    private static async Task<JsonDocument?> Read(WebSocket socket, CancellationToken token, SemaphoreSlim? sends = null)
     {
         using var message = new MemoryStream();
         var buffer = new byte[4096];
@@ -126,17 +171,29 @@ internal static class Loopback
             frame = await socket.ReceiveAsync(new ArraySegment<byte>(buffer), token);
             if (frame.MessageType == WebSocketMessageType.Close)
             {
-                await socket.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, null, token);
+                await CloseOutput(socket, WebSocketCloseStatus.NormalClosure, null, token, sends);
                 return null;
             }
             if (frame.MessageType != WebSocketMessageType.Text || message.Length + frame.Count > MaxMessage)
             {
-                await socket.CloseOutputAsync(WebSocketCloseStatus.PolicyViolation, "Invalid frame", token);
+                await CloseOutput(socket, WebSocketCloseStatus.PolicyViolation, "Invalid frame", token, sends);
                 return null;
             }
             message.Write(buffer, 0, frame.Count);
         } while (!frame.EndOfMessage);
         return JsonDocument.Parse(message.ToArray(), new JsonDocumentOptions { MaxDepth = 16 });
+    }
+
+    private static async Task CloseOutput(WebSocket socket, WebSocketCloseStatus status, string? detail,
+        CancellationToken token, SemaphoreSlim? sends)
+    {
+        if (sends is not null) await sends.WaitAsync(token);
+        try
+        {
+            if (socket.State is WebSocketState.Open or WebSocketState.CloseReceived)
+                await socket.CloseOutputAsync(status, detail, token);
+        }
+        finally { sends?.Release(); }
     }
 
     private static bool ValidEnvelope(JsonElement element, out Guid id)
