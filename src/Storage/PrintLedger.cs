@@ -160,7 +160,7 @@ internal sealed partial class Ledger
     internal List<PrintJob> MonitorSpooler() => ReadDocuments("""
          WHERE j.state IN ('Submitting', 'SentToWindows', 'NeedsReview')
            AND EXISTS (SELECT 1 FROM print_segments WHERE job=j.id)
-         ORDER BY CASE j.state WHEN 'Submitting' THEN 0 ELSE 1 END, j.utc DESC LIMIT 48
+         ORDER BY j.utc DESC LIMIT 48
         """);
 
     private List<PrintJob> ReadDocuments(string filter)

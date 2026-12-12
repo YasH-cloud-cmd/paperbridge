@@ -10,11 +10,18 @@ namespace PaperBridge;
 
 internal sealed class SpoolerMonitor
 {
+    private readonly object ledgerAccess = new();
     private IReadOnlyDictionary<string, WindowsJobEvidence> observations = new Dictionary<string, WindowsJobEvidence>();
 
     internal WindowsJobEvidence? Latest(string id) => Volatile.Read(ref observations).GetValueOrDefault(id);
 
     internal SpoolerMonitor(Ledger ledger, CancellationToken token) => _ = Task.Run(() => Observe(ledger, token));
+
+    internal void DrainLedgerReads()
+    {
+        // The owner cancels first. Wait only for SQLite, even if a driver call is still blocked.
+        lock (ledgerAccess) { }
+    }
 
     private async Task Observe(Ledger ledger, CancellationToken token)
     {
@@ -25,7 +32,7 @@ internal sealed class SpoolerMonitor
             {
                 try
                 {
-                    var watched = ledger.MonitorSpooler();
+                    var watched = ReadLedger(ledger.MonitorSpooler);
                     var snapshot = new Dictionary<string, WindowsJobEvidence>();
                     foreach (var job in watched)
                         if (Latest(job.Id) is { } last) snapshot[job.Id] = last;
@@ -36,7 +43,7 @@ internal sealed class SpoolerMonitor
                         {
                             var (queue, jobs) = SpoolerEvidence.ReadQueue(target.Key);
                             foreach (var job in target)
-                                snapshot[job.Id] = SpoolerEvidence.Match(queue, jobs, ledger.DocumentSegments(job.Id, limit: 32));
+                                snapshot[job.Id] = SpoolerEvidence.Match(queue, jobs, ReadLedger(() => ledger.DocumentSegments(job.Id, limit: 32)));
                         }
                         catch (Exception error) when (error is Win32Exception or PrintSystemException or UnauthorizedAccessException or ArgumentException) { }
                         Volatile.Write(ref observations, new Dictionary<string, WindowsJobEvidence>(snapshot));
@@ -47,5 +54,14 @@ internal sealed class SpoolerMonitor
             } while (await timer.WaitForNextTickAsync(token).ConfigureAwait(false));
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+
+        T ReadLedger<T>(Func<T> read)
+        {
+            lock (ledgerAccess)
+            {
+                token.ThrowIfCancellationRequested();
+                return read();
+            }
+        }
     }
 }

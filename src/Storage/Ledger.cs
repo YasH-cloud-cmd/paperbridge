@@ -60,6 +60,8 @@ internal sealed partial class Ledger
               state TEXT NOT NULL, revision INTEGER NOT NULL, evidence TEXT NOT NULL, utc TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS unresolved_print_jobs ON print_jobs(utc DESC) WHERE state='NeedsReview';
+            CREATE INDEX IF NOT EXISTS monitored_print_jobs ON print_jobs(utc DESC)
+              WHERE state IN ('Submitting', 'SentToWindows', 'NeedsReview');
             CREATE TABLE IF NOT EXISTS print_segments (
               job TEXT NOT NULL REFERENCES print_jobs(id), ordinal INTEGER NOT NULL, marker TEXT NOT NULL UNIQUE,
               first_sheet INTEGER NOT NULL, last_sheet INTEGER NOT NULL, win_id INTEGER, status TEXT NOT NULL,

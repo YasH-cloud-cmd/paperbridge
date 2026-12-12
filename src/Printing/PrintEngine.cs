@@ -453,6 +453,7 @@ internal sealed class PrintEngine : IDisposable
     public void Dispose()
     {
         lock (admission) stopping.Cancel();
+        spoolerMonitor.DrainLedgerReads();
         Inventory.Dispose();
         preparedCache.Dispose();
     }
