@@ -1,15 +1,16 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
-using System.Drawing;
-using System.Drawing.Imaging;
-using System.Drawing.Text;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
+using System.Windows;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
 using Windows.Data.Pdf;
 using Windows.Storage;
 using Windows.Storage.Streams;
@@ -112,7 +113,7 @@ internal static class DocumentPreparation
             var result = extension switch
             {
                 ".pdf" => await RenderPdf(source, work, request.Options).ConfigureAwait(false),
-                ".txt" => RenderText(source, work, request.Options, request.RequireUtf8),
+                ".txt" => await RenderTextOnSta(source, work, request.Options, request.RequireUtf8).ConfigureAwait(false),
                 _ when images.Contains(extension) => await RenderImage(source, work, request.Options).ConfigureAwait(false),
                 _ => throw new ArgumentException("This file type has no enabled local document renderer."),
             };
@@ -218,26 +219,38 @@ internal static class DocumentPreparation
         return new PreparedDocument(count, pages);
     }
 
+    private static Task<PreparedDocument> RenderTextOnSta(string path, string work, PrintOptions options, bool requireUtf8)
+    {
+        var completion = new TaskCompletionSource<PreparedDocument>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var thread = new Thread(() =>
+        {
+            try { completion.SetResult(RenderText(path, work, options, requireUtf8)); }
+            catch (Exception error) { completion.SetException(error); }
+        }) { IsBackground = true, Name = "PaperBridge text layout" };
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        return completion.Task;
+    }
+
     private static PreparedDocument RenderText(string path, string work, PrintOptions options, bool requireUtf8)
     {
-        const float dpi = 180;
+        const double dpi = 180;
+        const double pixelsPerDip = dpi / 96;
+        const int linesPerPage = 55;
         if (new FileInfo(path).Length > 3 * 1024 * 1024) throw new ArgumentException("Plain text input is limited to 3 MiB.");
-        using var referenceFont = new Font("Consolas", 10, FontStyle.Regular, GraphicsUnit.Point);
-        using var metrics = new Bitmap(1, 1);
-        metrics.SetResolution(dpi, dpi);
-        using var measure = Graphics.FromImage(metrics);
-        using var format = (StringFormat)StringFormat.GenericTypographic.Clone();
         var paper = options.Mode.Orientation == PaperOrientation.Portrait ? (options.Mode.WidthMm, options.Mode.HeightMm) :
             (options.Mode.HeightMm, options.Mode.WidthMm);
         var textWidth = paper.Item1 - 16;
         var textHeight = paper.Item2 - 16;
+        var widthDip = textWidth * 96 / 25.4;
+        var heightDip = textHeight * 96 / 25.4;
         var pageWidth = (int)Math.Ceiling(textWidth * dpi / 25.4);
         var pageHeight = (int)Math.Ceiling(textHeight * dpi / 25.4);
-        const int linesPerPage = 55;
-        var fontScale = Math.Min(1f, Math.Min(pageWidth / measure.MeasureString(new string('M', 90), referenceFont, int.MaxValue, format).Width,
-            (pageHeight / (float)linesPerPage - 1f) / referenceFont.GetHeight(measure)));
-        using var font = new Font("Consolas", 10 * fontScale, FontStyle.Regular, GraphicsUnit.Point);
-        var lineHeight = (int)Math.Ceiling(font.GetHeight(measure));
+        var face = new Typeface(new FontFamily("Consolas, Nirmala UI, Global User Interface"), FontStyles.Normal, FontWeights.Normal, FontStretches.Normal);
+        const double baseSize = 10 * 96 / 72d;
+        var rowHeight = heightDip / linesPerPage;
+        var reference = Shape(new string('M', 90), baseSize);
+        var fontSize = baseSize * Math.Min(1, Math.Min(widthDip / reference.Width, rowHeight / reference.Height));
         var lines = PaperPrintTextLines(File.ReadAllBytes(path), requireUtf8);
         var count = Math.Max(1, (lines.Count + linesPerPage - 1) / linesPerPage);
         options.Plan(count);
@@ -245,21 +258,35 @@ internal static class DocumentPreparation
         long output = 0;
         foreach (var number in PageRanges.Parse(options.Range, count, allWhenEmpty: true))
         {
-            using var bitmap = new Bitmap(pageWidth, pageHeight);
-            bitmap.SetResolution(dpi, dpi);
-            using var graphics = Graphics.FromImage(bitmap);
-            graphics.Clear(Color.White);
-            graphics.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
-            var page = lines.Skip((number - 1) * linesPerPage).Take(linesPerPage).ToArray();
-            for (var row = 0; row < page.Length; row++)
-                graphics.DrawString(page[row].Replace('\t', ' ').Replace('\r', ' '), font, Brushes.Black, 0, row * lineHeight, format);
+            var visual = new DrawingVisual();
+            using (var drawing = visual.RenderOpen())
+            {
+                drawing.DrawRectangle(Brushes.White, null, new Rect(0, 0, pageWidth / pixelsPerDip, pageHeight / pixelsPerDip));
+                var first = (number - 1) * linesPerPage;
+                for (var row = 0; row < linesPerPage && first + row < lines.Count; row++)
+                {
+                    var line = lines[first + row].Replace('\t', ' ').Replace('\r', ' ');
+                    if (string.IsNullOrWhiteSpace(line)) continue;
+                    var shaped = Shape(line, fontSize);
+                    var fit = Math.Min(widthDip / shaped.WidthIncludingTrailingWhitespace, rowHeight / shaped.Height);
+                    if (fit < 1) shaped = Shape(line, fontSize * fit);
+                    drawing.DrawText(shaped, new Point(0, row * rowHeight));
+                }
+            }
+            var bitmap = new RenderTargetBitmap(pageWidth, pageHeight, dpi, dpi, PixelFormats.Pbgra32);
+            bitmap.Render(visual);
             var rendered = PagePath(work, number);
-            bitmap.Save(rendered, ImageFormat.Png);
+            var encoder = new PngBitmapEncoder();
+            encoder.Frames.Add(BitmapFrame.Create(bitmap));
+            using (var stream = File.Create(rendered)) encoder.Save(stream);
             output += new FileInfo(rendered).Length;
             if (output > MaxOutputBytes) throw new InvalidOperationException("The rendered text exceeds the local workspace budget.");
             pages.Add(new PreparedPage(number, textWidth, textHeight));
         }
         return new PreparedDocument(count, pages);
+
+        FormattedText Shape(string text, double size) => new(text, CultureInfo.InvariantCulture, FlowDirection.LeftToRight,
+            face, size, Brushes.Black, pixelsPerDip);
     }
 
     internal static IReadOnlyList<string> PaperPrintTextLines(ReadOnlySpan<byte> bytes, bool requireUtf8 = false)

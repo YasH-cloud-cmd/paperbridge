@@ -491,7 +491,7 @@ public partial class MainWindow
             {
                 observedAtUtc = DateTimeOffset.UtcNow,
                 osVersion = Environment.OSVersion.Version.ToString(),
-                bridgeVersion = typeof(App).Assembly.GetName().Version?.ToString(),
+                bridgeVersion = App.DisplayVersion,
                 sqliteVersion = ledger?.Version, listening = station.Listening, authenticatedSessions = activeSessions,
                 queueObservations = latestQueues.Select(queue => new { queue.Observed, queue.StatusFlags, queue.Jobs, queue.Source }),
                 calibrationProfiles = settings.MediaCalibrations.Count, maintenanceQueues = settings.Maintenance.Count

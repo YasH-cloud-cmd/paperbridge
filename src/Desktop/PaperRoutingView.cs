@@ -50,6 +50,8 @@ public partial class MainWindow
         MixedPaperButton.IsEnabled = policy is not null && (policy.MixedPdf ||
             available && !stale && policy.Routes.Select(route => route.Tray.Id).Distinct().Skip(1).Any());
         MixedPaperButton.Content = policy?.MixedPdf == true ? "Disable mixed PDF sizes" : "Enable mixed PDF sizes";
+        DashboardTrayRouting.IsChecked = policy?.UseForDashboard == true;
+        DashboardTrayRouting.IsEnabled = policy is not null && (policy.UseForDashboard || available && !stale && policy.Routes.Length > 0);
         PaperRoutingStatus.Text = stale ? "The printer or driver changed. Remove the previous mappings and verify the trays again." :
             !available ? "Windows has no verified source list for editing. Refresh this printer to try again." :
             policy is null ? "Windows selects the tray. Save a mapping to assign a specific source to a paper size." :
@@ -93,7 +95,8 @@ public partial class MainWindow
             PaperRoutingIssue.Text = "Remove an existing mapping before adding another paper size.";
             return;
         }
-        WritePaperRouting(queue, new(queue.Driver, queue.Port, profile.Version, previous?.MixedPdf == true, routes));
+        WritePaperRouting(queue, new(queue.Driver, queue.Port, profile.Version, previous?.MixedPdf == true, routes,
+            previous?.UseForDashboard == true));
     }
 
     private static bool TryEdge(string text, int max, out int micrometres)
@@ -121,6 +124,14 @@ public partial class MainWindow
     {
         if (Printers.SelectedItem is WindowsQueue queue && settings.PaperRouting.TryGetValue(queue.Name, out var policy))
             WritePaperRouting(queue, policy with { MixedPdf = !policy.MixedPdf });
+    }
+
+    private void ToggleDashboardTrayRouting(object sender, RoutedEventArgs e)
+    {
+        if (Printers.SelectedItem is not WindowsQueue queue || !settings.PaperRouting.TryGetValue(queue.Name, out var policy)) return;
+        var enable = DashboardTrayRouting.IsChecked == true;
+        DashboardTrayRouting.IsChecked = policy.UseForDashboard;
+        WritePaperRouting(queue, policy with { UseForDashboard = enable });
     }
 
     private void WritePaperRouting(WindowsQueue queue, PrinterPaperRouting? policy)

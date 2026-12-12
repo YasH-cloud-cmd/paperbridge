@@ -62,7 +62,8 @@ internal sealed record PaperTrayRoute(PaperDimensions Paper, WindowsPaperTray Tr
     public string Label => $"{Paper.Label} → {Tray.Name}";
 }
 
-internal sealed record PrinterPaperRouting(string Driver, string Port, string DriverVersion, bool MixedPdf, PaperTrayRoute[] Routes)
+internal sealed record PrinterPaperRouting(string Driver, string Port, string DriverVersion, bool MixedPdf, PaperTrayRoute[] Routes,
+    bool UseForDashboard = false)
 {
     public bool Matches(WindowsQueue queue, string version) =>
         Driver == queue.Driver && Port == queue.Port && DriverVersion == version && version != "Unavailable";
@@ -70,6 +71,11 @@ internal sealed record PrinterPaperRouting(string Driver, string Port, string Dr
 
 internal static class PaperRouting
 {
+    internal static WindowsPaperTray? DashboardTray(PrintMode mode, PrinterPaperRouting? policy) =>
+        mode.Tray is null && policy is { UseForDashboard: true }
+            ? policy.Routes.SingleOrDefault(route => route.Paper == PaperDimensions.For(mode.WidthUm, mode.HeightUm))?.Tray
+            : null;
+
     public static IReadOnlyList<PrintSegment> Plan(PrintOptions options, PreparedDocument document,
         PrinterPaperRouting? policy)
     {

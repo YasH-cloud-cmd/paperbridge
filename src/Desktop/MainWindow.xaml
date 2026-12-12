@@ -139,7 +139,7 @@
                                 <StackPanel>
                                     <TextBlock x:Name="PrinterDetailName" Text="Select a printer" Style="{StaticResource CardTitle}"/>
                                     <TextBlock x:Name="PrinterDetail" Text="Choose a queue to see status, capabilities and source." Style="{StaticResource Muted}"/>
-                                    <Expander x:Name="PaperRoutingPanel" Header="Paper and trays for local files" Margin="0,12,0,0" IsEnabled="False">
+                                    <Expander x:Name="PaperRoutingPanel" Header="Paper and tray routing" Margin="0,12,0,0" IsEnabled="False">
                                         <StackPanel Margin="0,8,0,0">
                                             <TextBlock x:Name="PaperRoutingStatus" Style="{StaticResource Muted}" AutomationProperties.LiveSetting="Polite"/>
                                             <ListBox x:Name="PaperRoutes" DisplayMemberPath="Label" MaxHeight="116" Margin="0,8,0,5"
@@ -170,7 +170,8 @@
                                                 <Button x:Name="MixedPaperButton" Content="Enable mixed PDF sizes" Click="ToggleMixedPaper" IsEnabled="False"/>
                                             </WrapPanel>
                                             <TextBlock x:Name="PaperRoutingIssue" Style="{StaticResource Muted}" AutomationProperties.LiveSetting="Polite"/>
-                                            <TextBlock Text="These settings apply to files printed from this PC. PaperPrint orders use the paper selected on the dashboard. For local mixed PDFs, load a separate source for each paper size." Style="{StaticResource Muted}" Margin="0,5,0,0"/>
+                                            <CheckBox x:Name="DashboardTrayRouting" Content="Use mapped trays for PaperPrint orders" Click="ToggleDashboardTrayRouting" Margin="0,5,0,0"/>
+                                            <TextBlock Text="PaperPrint orders keep their requested paper size. A mapping applies when the order leaves the tray unspecified. For local mixed PDFs, load a separate source for each size." Style="{StaticResource Muted}" Margin="0,5,0,0"/>
                                         </StackPanel>
                                     </Expander>
                                     <Label Content="Physical alias group" Target="{Binding ElementName=PhysicalGroup}" Padding="0,12,0,4"/>
@@ -449,6 +450,7 @@
                                 <Button x:Name="PauseButton" Click="TogglePrinting" Content="Pause printing" IsEnabled="False"/>
                             </WrapPanel>
                             <TextBlock x:Name="QueueEmpty" Style="{StaticResource Muted}" Margin="0,0,0,9"/>
+                            <TextBlock x:Name="LiveWindowsEvidence" Style="{StaticResource Muted}" TextWrapping="Wrap" Margin="0,0,0,9" AutomationProperties.LiveSetting="Polite" Visibility="Collapsed"/>
                         </StackPanel>
                         <DockPanel>
                             <WrapPanel DockPanel.Dock="Bottom" Margin="0,7,0,0">

@@ -44,7 +44,7 @@ internal sealed class StatusWindow : Window
         controls.Children.Add(support);
         content.Children.Add(code);
         content.Children.Add(pairStatus);
-        content.Children.Add(new TextBlock { Text = $"Version {typeof(App).Assembly.GetName().Version}", Margin = new Thickness(0, 12, 0, 0) });
+        content.Children.Add(new TextBlock { Text = $"Version {App.DisplayVersion}", Margin = new Thickness(0, 12, 0, 0) });
         System.Windows.Automation.AutomationProperties.SetName(code, "One-time pairing code");
         expiry.Tick += (_, _) => { ClearCode(); pairStatus.Text = "Pairing code expired."; };
         pair.Click += (_, _) => BeginPairing();

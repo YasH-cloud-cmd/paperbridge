@@ -36,6 +36,7 @@ internal sealed class PrintEngine : IDisposable
     private readonly SubmissionOrder orderOfSubmission = new();
     private readonly SemaphoreSlim workspaces = new(2);
     internal PrinterInventory Inventory { get; }
+    private readonly SpoolerMonitor spoolerMonitor;
     private readonly ConcurrentDictionary<Guid, CancellationTokenSource> active = new();
     private readonly ConcurrentDictionary<string, DeviceReport> telemetry = new();
     private readonly CancellationTokenSource stopping = new();
@@ -47,6 +48,7 @@ internal sealed class PrintEngine : IDisposable
     public bool Paused { get => paused; set => paused = value; }
     public PrintJob? Find(Guid id) => ledger.FindDocument(id);
     public List<SegmentEvidence> Evidence(string id) => ledger.DocumentSegments(id);
+    internal WindowsJobEvidence? WindowsEvidence(string id) => spoolerMonitor.Latest(id);
     public DeviceReport? DeviceStatus(string queue) => telemetry.GetValueOrDefault(queue);
     public void StoreDeviceStatus(string queue, DeviceReport report) => telemetry[queue] = report;
     public void ClearDeviceStatus(string queue) => telemetry.TryRemove(queue, out _);
@@ -90,6 +92,7 @@ internal sealed class PrintEngine : IDisposable
             if (Guid.TryParseExact(Path.GetFileName(leftover), "N", out _)) Cleanup(leftover);
         ledger.ReconcileDocuments();
         Inventory = new();
+        spoolerMonitor = new(ledger, stopping.Token);
     }
 
     public PrintJob QueueLocal(string path, WindowsQueue queue, PrintOptions options, LocalPrintApproval approval)
@@ -111,6 +114,7 @@ internal sealed class PrintEngine : IDisposable
             CreatePrivateWorkspace(work);
             var (local, digest) = await CopyLocalFile(source, work, stamp, stopping.Token).ConfigureAwait(false);
             var document = await DocumentPreparation.RunWorker(local, work, options, stopping.Token).ConfigureAwait(false);
+            RemoveScratchFile(local);
             using var original = System.Drawing.Image.FromFile(DocumentPreparation.PagePath(work, document.Pages[0].Number));
             var scale = Math.Min(1.0, 440d / Math.Max(original.Width, original.Height));
             using var thumbnail = new System.Drawing.Bitmap(original,
@@ -205,8 +209,10 @@ internal sealed class PrintEngine : IDisposable
             var path = Path.Combine(work, "document" + file.Extension);
             await Download(file, path, until, deadline.Token).ConfigureAwait(false);
             var document = await DocumentPreparation.RunWorker(path, work, options, deadline.Token, requireUtf8: true).ConfigureAwait(false);
+            RemoveScratchFile(path);
             if (document.PageCount != file.PageCount) return "PageCountMismatch";
-            Preflight(route.Queue, options.PlanSegments(document.PageCount), document);
+            var paperPolicy = RelevantPaperPolicy(settings(), route.Queue, options.Mode, shop: true);
+            Preflight(route.Queue, PlanDashboardMedia(route.Queue, options, document.PageCount, paperPolicy), document);
             if (!deadline.IsCancellationRequested && preparedCache.Store(key, until, document, work)) return "Prepared";
             return "Unavailable";
         }
@@ -259,10 +265,10 @@ internal sealed class PrintEngine : IDisposable
                 // Enqueue workspace reservations in admission order. Later
                 // prepared documents cannot exhaust the budget ahead of an earlier one.
                 var workspace = workspaces.WaitAsync(cancellation.Token);
-                var localPaperPolicy = file is null ? local.PaperRouting.GetValueOrDefault(target.Name) : null;
+                var paperPolicy = RelevantPaperPolicy(local, target, options.Mode, shop: file is not null);
                 changed();
                 _ = Task.Run(() => Execute(accepted.Job, target, options, file, source, startBy, destination,
-                    approval, ticket, workspace, localPaperPolicy, cancellation.Token));
+                    approval, ticket, workspace, paperPolicy, cancellation.Token));
             }
             return accepted.Job;
         }
@@ -315,6 +321,7 @@ internal sealed class PrintEngine : IDisposable
             if (document is null)
             {
                 document = await DocumentPreparation.RunWorker(source, work, options, token, requireUtf8: file is not null).ConfigureAwait(false);
+                RemoveScratchFile(source);
                 BridgeTiming.Elapsed("render", renderStart);
             }
             if (file is not null && file.PageCount != document.PageCount)
@@ -330,9 +337,16 @@ internal sealed class PrintEngine : IDisposable
             var driverCheck = Stopwatch.GetTimestamp();
             var current = RevalidateDestination();
             var segments = file is null ? PlanLocalMedia(current, options, document, paperPolicy) :
-                options.PlanSegments(document.PageCount);
+                PlanDashboardMedia(current, options, document.PageCount, paperPolicy);
             var modes = Preflight(current, segments, document);
             BridgeTiming.Elapsed("driver-validation", driverCheck);
+            var lastUse = new Dictionary<int, int>();
+            for (var index = 0; index < segments.Count; index++)
+                foreach (var sheet in segments[index].Sheets)
+                {
+                    lastUse[sheet.Front.Number] = index;
+                    if (sheet.Back is { } back) lastUse[back.Number] = index;
+                }
             for (var index = 0; index < segments.Count; index++)
             {
                 var latest = settings();
@@ -372,6 +386,9 @@ internal sealed class PrintEngine : IDisposable
                     },
                     idFromWindows => ledger.RecordSegmentId(job, ordinal, idFromWindows), token, current).ConfigureAwait(false);
                 ledger.FinishSegment(job, ordinal);
+                foreach (var side in sides)
+                    if (side is not null && lastUse[side.Page] == index)
+                        RemoveScratchFile(DocumentPreparation.PagePath(work, side.Page));
             }
             var settlement = Stopwatch.GetTimestamp();
             ledger.UpdateDocument(job, "SentToWindows", "Windows accepted all segments. Physical output has no device confirmation.");
@@ -400,7 +417,7 @@ internal sealed class PrintEngine : IDisposable
         }
 
         bool MediaPolicyChanged(StationSettings station) =>
-            file is null && !ReferenceEquals(paperPolicy, station.PaperRouting.GetValueOrDefault(target.Name));
+            !ReferenceEquals(paperPolicy, RelevantPaperPolicy(station, target, options.Mode, shop: file is not null));
 
         WindowsQueue RevalidateDestination()
         {
@@ -457,11 +474,32 @@ internal sealed class PrintEngine : IDisposable
     private static IReadOnlyList<PrintSegment> PlanLocalMedia(WindowsQueue queue, PrintOptions options, PreparedDocument document,
         PrinterPaperRouting? policy)
     {
-        if (policy is not null && !policy.Matches(queue, DriverProfiles.Version(queue)))
-            throw new PrintValidationException("MEDIA_MISMATCH", "Review the tray mappings after the Windows printer or driver changed.");
         var segments = PaperRouting.Plan(options, document, policy);
+        return VerifyMappedTrays(queue, segments, policy);
+    }
+
+    internal static IReadOnlyList<PrintSegment> PlanDashboardMedia(WindowsQueue queue, PrintOptions options, int pageCount,
+        PrinterPaperRouting? policy)
+    {
+        var tray = PaperRouting.DashboardTray(options.Mode, policy);
+        if (tray is null) return options.PlanSegments(pageCount);
+        var routed = options with { Mode = options.Mode with { Tray = tray.Key } };
+        return VerifyMappedTrays(queue, routed.PlanSegments(pageCount), policy);
+    }
+
+    private static PrinterPaperRouting? RelevantPaperPolicy(StationSettings station, WindowsQueue queue, PrintMode mode, bool shop)
+    {
+        var policy = station.PaperRouting.GetValueOrDefault(queue.Name);
+        return !shop || PaperRouting.DashboardTray(mode, policy) is not null ? policy : null;
+    }
+
+    private static IReadOnlyList<PrintSegment> VerifyMappedTrays(WindowsQueue queue, IReadOnlyList<PrintSegment> segments,
+        PrinterPaperRouting? policy)
+    {
         if (policy is not null)
         {
+            if (!policy.Matches(queue, DriverProfiles.Version(queue)))
+                throw new PrintValidationException("MEDIA_MISMATCH", "Review the tray mappings after the Windows printer or driver changed.");
             var usedTrays = segments.Select(segment => segment.Mode.Tray).Distinct();
             var mappedTrays = policy.Routes.Select(route => route.Tray).Where(tray => usedTrays.Contains(tray.Key)).Distinct().ToArray();
             if (mappedTrays.Length > 0 && !mappedTrays.All(DriverProfiles.ReadPaperTrays(queue).Contains))
@@ -602,6 +640,13 @@ internal sealed class PrintEngine : IDisposable
         var resolved = Path.GetFullPath(path);
         if (Path.GetDirectoryName(resolved) != workRoot || !Guid.TryParseExact(Path.GetFileName(resolved), "N", out _)) return;
         try { if (Directory.Exists(resolved)) Directory.Delete(resolved, recursive: true); }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+    }
+
+    private static void RemoveScratchFile(string path)
+    {
+        try { File.Delete(path); }
         catch (IOException) { }
         catch (UnauthorizedAccessException) { }
     }

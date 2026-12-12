@@ -33,7 +33,7 @@ internal static class SelfTest
             VerifyUi(args);
             RunChecks().GetAwaiter().GetResult();
             File.WriteAllLines(path, new[] {
-                "PASS: Local file inspection and preview, portable startup guard, recovery beyond recent history, UTF-8 and local UTF-16 pagination, PDF/JPEG/PNG/TXT preparation, Office rejection before download or print admission, mixed PDF stock planning, Windows validation and signed local WebSocket sessions."
+                "PASS: Local file inspection and preview, portable startup guard, recovery beyond recent history, shaped UTF-8/UTF-16 text, PDF/JPEG/PNG preparation, Office gate, signed stock and tray policy, Windows spooler evidence, and signed local WebSocket sessions."
             }.Concat(measurements));
             return 0;
         }
@@ -309,6 +309,18 @@ internal static class SelfTest
             Check(planned.Count == 2 && planned.All(segment => segment.Sheets[1].Back is null), "Blank back remains in its copy");
             var submitting = reopened.BeginSegment(acceptedDocument.Job, 1, planned[0], "fixture-marker");
             reopened.RecordSegmentId(submitting, 1, 452);
+            var windowEvidence = SpoolerEvidence.Match(testQueue with { StatusFlags = 8 | 4194304 },
+                [new(452, "fixture-marker", System.Printing.PrintJobStatus.Printing | System.Printing.PrintJobStatus.PaperOut, 2),
+                 new(453, "other-job", System.Printing.PrintJobStatus.Printed, 5)],
+                reopened.DocumentSegments(jobId.ToString()));
+            var segment = windowEvidence.Segments.Single();
+            Check(windowEvidence.QueueIssues.SequenceEqual(["PaperJam", "DoorOpen"]) && segment.WindowsId == 452 &&
+                segment.PagesPrinted == 2 && segment.Issues.SequenceEqual(["PaperOut"]),
+                "Windows observations retain the original marker and ID and distinguish queue issues from job issues");
+            var missing = SpoolerEvidence.Match(testQueue, [new(452, "reused-ID", System.Printing.PrintJobStatus.Printed, 2)],
+                reopened.DocumentSegments(jobId.ToString())).Segments.Single();
+            Check(missing.Status == "NotObserved" && missing.WindowsId is null &&
+                reopened.FindDocument(jobId)?.State == "Submitting", "Unrelated spool jobs cannot determine the original output");
             reopened.ReconcileDocuments();
             Check(reopened.FindDocument(jobId)?.State == "NeedsReview" && reopened.DocumentSegments(jobId.ToString()).Single().WindowsId == 452,
                 "Paper submission crash preserves Windows segment evidence");
@@ -474,6 +486,10 @@ internal static class SelfTest
         foreach (var paper in sizes[..4])
         {
             var signedMode = mode with { WidthUm = paper.WidthUm, HeightUm = paper.HeightUm };
+            Check(PaperRouting.DashboardTray(signedMode, policy) is null &&
+                PaperRouting.DashboardTray(signedMode, policy with { UseForDashboard = true })?.Key == routes[Array.IndexOf(sizes, paper)].Tray.Key &&
+                PaperRouting.DashboardTray(signedMode with { Tray = "Upper" }, policy with { UseForDashboard = true }) is null,
+                "Dashboard tray mapping is opt-in, selects the exact size, and defers to an explicit tray");
             var signed = new PrintOptions(signedMode, 2, "2-5", "2-3", "2-4").PlanSegments(document.PageCount);
             Check(signed.All(segment => segment.Mode.WidthUm == paper.WidthUm && segment.Mode.HeightUm == paper.HeightUm &&
                     segment.Mode.Tray is null && segment.Mode.Orientation == PaperOrientation.Portrait &&
@@ -532,9 +548,10 @@ internal static class SelfTest
 
         using var engine = new PrintEngine(new Ledger(folder), folder, StationSettings.Empty, () => {});
         var unicode = Path.Combine(folder, "local-utf16.txt");
-        File.WriteAllText(unicode, string.Join("\r\n", Enumerable.Repeat(new string('é', 90), 55)), Encoding.Unicode);
+        File.WriteAllText(unicode, string.Join("\r\n", Enumerable.Repeat("हिंदी मराठी · प्रिंट · क्ष त्र ज्ञ", 55)), Encoding.Unicode);
         var unicodePreview = await engine.InspectLocal(unicode, new PrintOptions(mode, 1, "")).ConfigureAwait(false);
-        Check(unicodePreview.Approval.PageCount == 1, "The packaged worker paginates a 55-line UTF-16 local file as one page");
+        Check(unicodePreview.Approval.PageCount == 1 && unicodePreview.Preview.Length > 1024,
+            "The packaged worker renders and paginates 55 lines of Devanagari UTF-16 text");
         try
         {
             await engine.InspectLocal(Path.Combine(folder, "customer.ODT"), new PrintOptions(mode, 1, "")).ConfigureAwait(false);

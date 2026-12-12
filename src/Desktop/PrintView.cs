@@ -8,6 +8,7 @@ using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media.Imaging;
+using System.Windows.Threading;
 using Microsoft.Win32;
 
 namespace PaperBridge;
@@ -62,6 +63,10 @@ public partial class MainWindow
             "Confirmed", "FailedBeforeSubmit", "CancelledBeforeSubmit", "OperatorClosed" };
         QueueStateFilter.SelectedIndex = 0;
         printFormReady = true;
+        var evidenceTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(4) };
+        evidenceTimer.Tick += (_, _) => UpdateLiveWindowsEvidence();
+        Loaded += (_, _) => evidenceTimer.Start();
+        Closed += (_, _) => evidenceTimer.Stop();
         UpdatePrintSetup();
         RefreshDocuments();
 
@@ -465,6 +470,21 @@ public partial class MainWindow
         InspectDocumentButton.IsEnabled = ReviewLocalButton.IsEnabled && spoolerInspection is not { IsCompleted: false };
         CancelDocumentButton.IsEnabled = selected?.State is "Accepted" or "Preparing" or "Submitting";
         OpenDocumentQueueButton.IsEnabled = selected is not null;
+        UpdateLiveWindowsEvidence();
+    }
+
+    private void UpdateLiveWindowsEvidence()
+    {
+        if (LiveWindowsEvidence is null) return;
+        var observed = DocumentJobs.SelectedItem is PrintJob job ? printEngine?.WindowsEvidence(job.Id) : null;
+        LiveWindowsEvidence.Visibility = observed is null ? Visibility.Collapsed : Visibility.Visible;
+        if (observed is null) return;
+        var issues = observed.QueueIssues.Concat(observed.Segments.SelectMany(segment => segment.Issues)).Distinct();
+        var statuses = observed.Segments.Select(segment => segment.Status).Distinct();
+        var text = $"Windows spooler · {observed.ObservedAt.ToLocalTime():t}" + (observed.Stale ? " · Stale" : "") +
+            $"\n{observed.QueueStatus}\nOriginal jobs: {string.Join(", ", statuses)}";
+        if (issues.Any()) text += $"\nReported issues: {string.Join(", ", issues)}";
+        if (LiveWindowsEvidence.Text != text) LiveWindowsEvidence.Text = text;
     }
 
     private async void InspectPrintDocument(object sender, RoutedEventArgs e)

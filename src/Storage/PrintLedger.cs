@@ -157,6 +157,12 @@ internal sealed partial class Ledger
 
     public List<PrintJob> UnresolvedDocuments() => ReadDocuments(" WHERE j.state='NeedsReview' ORDER BY j.utc DESC");
 
+    internal List<PrintJob> MonitorSpooler() => ReadDocuments("""
+         WHERE j.state IN ('Submitting', 'SentToWindows', 'NeedsReview')
+           AND EXISTS (SELECT 1 FROM print_segments WHERE job=j.id)
+         ORDER BY CASE j.state WHEN 'Submitting' THEN 0 ELSE 1 END, j.utc DESC LIMIT 48
+        """);
+
     private List<PrintJob> ReadDocuments(string filter)
     {
         using var connection = Open();
@@ -177,11 +183,12 @@ internal sealed partial class Ledger
         return counts;
     }
 
-    public List<SegmentEvidence> DocumentSegments(string id)
+    public List<SegmentEvidence> DocumentSegments(string id, int limit = -1)
     {
         using var connection = Open();
         using var command = Command(connection, null,
-            "SELECT ordinal,marker,first_sheet,last_sheet,win_id,status FROM print_segments WHERE job=$id ORDER BY ordinal", ("$id", id));
+            "SELECT ordinal,marker,first_sheet,last_sheet,win_id,status FROM print_segments WHERE job=$id ORDER BY ordinal LIMIT $limit",
+            ("$id", id), ("$limit", limit));
         using var reader = command.ExecuteReader();
         var results = new List<SegmentEvidence>();
         while (reader.Read())

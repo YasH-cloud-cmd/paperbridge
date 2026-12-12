@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Reflection;
 using System.Threading;
 using System.Windows;
 using Forms = System.Windows.Forms;
@@ -182,4 +183,8 @@ public partial class App : Application
 
     internal static string DataDirectory => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PaperPrint", "Bridge", "Development");
+
+    internal static string DisplayVersion =>
+        typeof(App).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion.Split('+')[0] ??
+        typeof(App).Assembly.GetName().Version?.ToString() ?? "Unknown";
 }

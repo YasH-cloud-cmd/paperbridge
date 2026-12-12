@@ -136,8 +136,15 @@ internal static class ShopProtocol
 
     private static Reply Status(string type, PrintJob job, PrintEngine engine, Pairing pairing)
     {
+        var windows = engine.WindowsEvidence(job.Id);
         var payload = new { installationId = pairing.InstallationId, shopId = job.Shop, attemptId = job.Id, state = job.State,
             revision = job.Revision, observedAt = job.Time,
+            windowsSpooler = windows is null ? null : new
+            {
+                observedAt = windows.ObservedAt, stale = windows.Stale, queueStatus = windows.QueueStatus, queueIssues = windows.QueueIssues,
+                segments = windows.Segments.Select(segment => new { number = segment.Number, windowsId = segment.WindowsId,
+                    status = segment.Status, pagesPrinted = segment.PagesPrinted, issues = segment.Issues })
+            },
             failureCode = job.State == "FailedBeforeSubmit"
                 ? new[] { "PAGE_COUNT_MISMATCH", "PAPER_SIZE_SUBSTITUTED", "MEDIA_MISMATCH", "UNSUPPORTED_PRINT_COMBINATION", "INVALID_TEXT_ENCODING" }
                     .FirstOrDefault(code => job.Evidence.StartsWith(code + ":", StringComparison.Ordinal))
