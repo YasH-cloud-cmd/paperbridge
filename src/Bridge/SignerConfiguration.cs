@@ -13,6 +13,7 @@ internal sealed record SignerConfiguration(string KeyId, string PublicKeyPem)
 {
     internal const string FileName = "trusted-signer.json";
     internal const string PublishedPath = "/api/public/bridge-signer";
+    internal static readonly TimeSpan DownloadTimeout = TimeSpan.FromSeconds(15);
     private static readonly HttpClient portal = new(new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false });
 
     public static SignerConfiguration Read(string path)
@@ -27,7 +28,7 @@ internal sealed record SignerConfiguration(string KeyId, string PublicKeyPem)
 
     internal static async Task Download(string directory)
     {
-        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        using var deadline = new CancellationTokenSource(DownloadTimeout);
         using var response = await portal.GetAsync(Loopback.Origin + PublishedPath, HttpCompletionOption.ResponseHeadersRead,
             deadline.Token).ConfigureAwait(false);
         if (response.StatusCode != HttpStatusCode.OK || response.Content.Headers.ContentType?.MediaType != "application/json")

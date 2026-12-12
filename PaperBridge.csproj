@@ -8,7 +8,7 @@
     <PlatformTarget>x64</PlatformTarget>
     <ApplicationIcon>assets/paperbridge.ico</ApplicationIcon>
     <Product>PaperBridge</Product>
-    <Version>1.1.0-rc.3</Version>
+    <Version>1.1.0-rc.4</Version>
     <Description>Windows print bridge for PaperPrint</Description>
     <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
   </PropertyGroup>

@@ -21,7 +21,10 @@ internal static class Loopback
     internal const string Protocol = "paperprint.bridge.v1";
     internal const string Origin = "https://paperprint.app";
     internal const string AlternateOrigin = "https://paperprint.ink";
-    internal static bool IsPaperPrintOrigin(string? origin) => origin is Origin or AlternateOrigin;
+    internal const string WwwOrigin = "https://www.paperprint.app";
+    internal const string WwwAlternateOrigin = "https://www.paperprint.ink";
+    internal static bool IsPaperPrintOrigin(string? origin) => origin is Origin or AlternateOrigin or WwwOrigin or WwwAlternateOrigin;
+    internal static bool IsFileTicketOrigin(string? origin) => origin is Origin or AlternateOrigin;
     internal const int Port = 17171;
     internal const string Path = "/bridge/v1";
     private const int MaxMessage = 256 * 1024;

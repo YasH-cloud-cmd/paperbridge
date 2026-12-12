@@ -33,7 +33,7 @@ internal static class SelfTest
             VerifyUi(args);
             RunChecks().GetAwaiter().GetResult();
             File.WriteAllLines(path, new[] {
-                "PASS: Local file inspection and preview, portable startup guard, recovery beyond recent history, shaped UTF-8/UTF-16 text, PDF/JPEG/PNG preparation, Office gate, signed stock and tray policy, Windows spooler evidence, and signed local WebSocket sessions."
+                "PASS: Local file inspection and preview, portable startup guard, recovery beyond recent history, shaped UTF-8/UTF-16 text, PDF/JPEG/PNG preparation, Office gate, tray policy, Windows spooler evidence, and canonical and www origin-bound WebSocket grants."
             }.Concat(measurements));
             return 0;
         }
@@ -173,6 +173,7 @@ internal static class SelfTest
         }
         Check(MainWindow.ListenerBackoff(1) == TimeSpan.FromSeconds(2) &&
             MainWindow.ListenerBackoff(int.MaxValue) == TimeSpan.FromSeconds(60), "Fixed port retry remains bounded");
+        Check(SignerConfiguration.DownloadTimeout == TimeSpan.FromSeconds(15), "Signer download allows a bounded slow connection");
         var order = new SubmissionOrder();
         using var first = order.Reserve("PORT:UTF8-α");
         using var cancelled = order.Reserve("port:utf8-α");
@@ -378,15 +379,20 @@ internal static class SelfTest
             throw new InvalidOperationException("A listener must fail when its port is occupied.");
         }
         catch (IOException error) when (error.GetBaseException() is System.Net.Sockets.SocketException) { }
-        using var rejected = new ClientWebSocket();
-        rejected.Options.AddSubProtocol(Loopback.Protocol);
-        rejected.Options.SetRequestHeader("Origin", "https://example.invalid");
-        try
+        foreach (var origin in new[] { "https://example.invalid", "https://www.paperprint.app.example.invalid",
+            "http://www.paperprint.app", "https://www.paperprint.ink:8443" })
         {
-            await rejected.ConnectAsync(url, timeout.Token).ConfigureAwait(false);
-            throw new InvalidOperationException("Unexpected origin was accepted");
+            using var rejected = new ClientWebSocket();
+            rejected.Options.AddSubProtocol(Loopback.Protocol);
+            rejected.Options.SetRequestHeader("Origin", origin);
+            rejected.Options.CollectHttpResponseDetails = true;
+            try
+            {
+                await rejected.ConnectAsync(url, timeout.Token).ConfigureAwait(false);
+                throw new InvalidOperationException("Unexpected origin was accepted");
+            }
+            catch (WebSocketException) when (rejected.HttpStatusCode == System.Net.HttpStatusCode.Forbidden) { }
         }
-        catch (WebSocketException) { }
 
         using var socket = new ClientWebSocket();
         socket.Options.AddSubProtocol(Loopback.Protocol);
@@ -681,10 +687,42 @@ internal static class SelfTest
             });
             await using var host = await Loopback.Start(reopened, engine: webEngine, port: 0).ConfigureAwait(false);
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(12));
+            var url = new UriBuilder(host.Urls.Single()) { Scheme = "ws", Path = Loopback.Path }.Uri;
+            foreach (var origin in new[] { Loopback.WwwOrigin, Loopback.WwwAlternateOrigin })
+            {
+                Check(!Loopback.IsFileTicketOrigin(origin), "Dashboard aliases do not add a file-ticket origin");
+                using var aliasSocket = new ClientWebSocket();
+                aliasSocket.Options.AddSubProtocol(Loopback.Protocol);
+                aliasSocket.Options.SetRequestHeader("Origin", origin);
+                await aliasSocket.ConnectAsync(url, timeout.Token).ConfigureAwait(false);
+                var aliasBuffer = new byte[4096];
+                var aliasFrame = await aliasSocket.ReceiveAsync(new ArraySegment<byte>(aliasBuffer), timeout.Token).ConfigureAwait(false);
+                using var aliasHello = JsonDocument.Parse(aliasBuffer.AsMemory(0, aliasFrame.Count));
+                var aliasChallenge = aliasHello.RootElement.GetProperty("body").GetProperty("challenge").GetString()!;
+                var grant = Grant("session", aliasChallenge, shop, origin);
+                Check(await reopened.Authenticate(grant, aliasChallenge).ConfigureAwait(false) is null,
+                    "A www grant cannot authenticate an apex socket");
+                var aliasPayload = JsonSerializer.SerializeToUtf8Bytes(new
+                {
+                    v = 1, type = "authenticate", requestId = Guid.NewGuid(), body = new { grant }
+                });
+                await aliasSocket.SendAsync(new ArraySegment<byte>(aliasPayload), WebSocketMessageType.Text, true, timeout.Token).ConfigureAwait(false);
+                aliasFrame = await aliasSocket.ReceiveAsync(new ArraySegment<byte>(aliasBuffer), timeout.Token).ConfigureAwait(false);
+                using var aliasResponse = JsonDocument.Parse(aliasBuffer.AsMemory(0, aliasFrame.Count));
+                Check(aliasResponse.RootElement.GetProperty("type").GetString() == "authenticated",
+                    "The www WebSocket authenticates with an exact-origin claim and the canonical issuer");
+                var aliasSession = await reopened.Authenticate(grant, aliasChallenge, origin: origin).ConfigureAwait(false);
+                Check(aliasSession is not null, "The www session is bound to its own origin");
+                using var allowedJob = await reopened.VerifyJobToken(Grant("print", "", shop, origin, Guid.NewGuid()),
+                    aliasSession!, "print").ConfigureAwait(false);
+                using var wrongJob = await reopened.VerifyJobToken(Grant("print", "", shop, Loopback.Origin, Guid.NewGuid()),
+                    aliasSession!, "print").ConfigureAwait(false);
+                Check(allowedJob is not null && wrongJob is null, "Print grants remain bound to the exact www session origin");
+                await aliasSocket.CloseAsync(WebSocketCloseStatus.NormalClosure, null, timeout.Token).ConfigureAwait(false);
+            }
             using var socket = new ClientWebSocket();
             socket.Options.AddSubProtocol(Loopback.Protocol);
             socket.Options.SetRequestHeader("Origin", Loopback.Origin);
-            var url = new UriBuilder(host.Urls.Single()) { Scheme = "ws", Path = Loopback.Path }.Uri;
             await socket.ConnectAsync(url, timeout.Token).ConfigureAwait(false);
             async Task<JsonDocument> Receive()
             {

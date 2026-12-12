@@ -8,7 +8,7 @@ PaperBridge is the Windows companion app for PaperPrint. It accepts authorized j
 
 Use the [Lovable implementation guide](installer/SHOPKEEPER-README.md), [staged website files](lovable-overlay) and [wire protocol](PROTOCOL.md). Deploy the signer route, mount the connection controls in the authenticated shop dashboard and add a durable server-side claim per printable order document.
 
-1. **Connect.** The shopkeeper clicks **Connect Bridge**. The browser opens `ws://127.0.0.1:17171/bridge/v1` with subprotocol `paperprint.bridge.v1`. Bridge accepts the exact top-level HTTPS origins `paperprint.app` and `paperprint.ink`. Chrome may request local access on first use.
+1. **Connect.** The shopkeeper clicks **Connect Bridge**. The browser opens `ws://127.0.0.1:17171/bridge/v1` with subprotocol `paperprint.bridge.v1`. Bridge accepts the two PaperPrint domains and their exact `www` aliases over HTTPS. Chrome may request local access on first use.
 2. **Authenticate.** Bridge sends a challenge and its installation public key. PaperPrint verifies shop ownership and returns a short-lived ES256 grant bound to the shop, installation, socket origin and challenge. First pairing also requires the one-time code shown in Bridge. The browser verifies Bridge's signed proof and pins the installation identity.
 3. **Transfer.** The authenticated browser sends a signed print grant over loopback. The grant carries settings and a short-lived file ticket. The Windows app downloads the raw bytes directly from the PaperPrint HTTPS ticket route, then verifies byte count and SHA-256 before rendering.
 4. **Print and reconcile.** Bridge checks the physical printer and effective driver settings, persists an immutable attempt ID and submits the selected sheets. The dashboard verifies each signed receipt. On reconnect or timeout it looks up the same attempt via `jobs.get`. Windows acceptance and physical confirmation are separate states.
@@ -69,7 +69,7 @@ Printer discovery shows Windows reports with source and age. **Job evidence** sh
 
 ### Browser connection
 
-Bridge automatically listens at `ws://127.0.0.1:17171/bridge/v1`. It accepts `https://paperprint.app` and `https://paperprint.ink` with subprotocol `paperprint.bridge.v1`. **Settings** shows an authenticated connection, pairing status, or the fixed-port conflict and retry interval. Bridge becomes ready to authenticate when the operator first gets a pairing code and the published HTTPS signer route is available.
+Bridge automatically listens at `ws://127.0.0.1:17171/bridge/v1`. It accepts `https://paperprint.app`, `https://paperprint.ink`, `https://www.paperprint.app`, and `https://www.paperprint.ink` with subprotocol `paperprint.bridge.v1`. Grants must bind the exact connected origin and use the canonical issuer `https://paperprint.app`. The live aliases redirect to `paperprint.app`, so existing deployments use its canonical flow. A deployment that begins serving a dashboard directly on a `www` origin also needs a website client and signer that authorize that origin. **Settings** shows the connection or pairing status. The canonical public signer fetch waits up to 15 seconds during first-time setup.
 
 Bridge caches the public signing key in its per-user data directory. Environment variables remain a portable development fallback. A locally generated two-minute code and a valid server grant bind the installation to the active shop. The [Lovable overlay](lovable-overlay) uses the existing Supabase authentication middleware. The engine verifies the SHA-256 and length of authorized files before rendering and validates all print segments before Windows submission. Temporary workspaces are restricted to the Windows user. Bridge deletes its raw working copy after rendering and deletes rendered pages after their final spool submission. The prepared cache holds at most four encrypted entries of 32 MiB each, with a 64 MiB total, within the original lease. These controls reduce local retention. Storage-media sanitization and the Windows spooler's retention are separate concerns.
 
@@ -77,7 +77,7 @@ Bridge caches the public signing key in its per-user data directory. Environment
 
 ### Verification and release scope
 
-See [candidate verification](docs/VERIFICATION_REPORT.md), [V1 compatibility](docs/COMPATIBILITY_REPORT.md) and [performance evidence](docs/PERFORMANCE_REPORT.md) for software checks and outstanding acceptance tests. Physical print compatibility, production Chrome permissions, and device-confirmed completion require a reference installation. This bundle is unsigned.
+See [candidate verification](docs/VERIFICATION_REPORT.md), [V1 compatibility](docs/COMPATIBILITY_REPORT.md) and [performance evidence](docs/PERFORMANCE_REPORT.md) for software checks and outstanding acceptance tests. Physical print compatibility, production Chrome permissions, and device-confirmed completion require a reference installation. Builds without a publisher's certificate are unsigned.
 
 The Windows x64 installer includes the .NET 10 LTS runtime. Shop PCs do not need a separate SDK or runtime install. Build on Windows with the .NET 10 SDK and run the staged website tests with Node.js 22.18 or later. [.NET support policy](https://dotnet.microsoft.com/en-us/platform/support/policy/dotnet-core)
 
@@ -85,6 +85,8 @@ The Windows x64 installer includes the .NET 10 LTS runtime. Shop PCs do not need
 .\installer\Build-Setup.ps1
 node --test .\tests\bridge-overlay.test.mjs
 ```
+
+For a signed build, supply `-SigningCertificateThumbprint` for a trusted code-signing certificate in the current user's Windows certificate store and `-TimestampUrl` for its HTTPS RFC 3161 service. Install Windows SDK SignTool and add it to PATH, or provide its path with `-SignTool`. The build signs the application executable and DLL before packaging, signs the installer, and requires a valid timestamp and signature for each. SmartScreen evaluates publisher and download reputation independently. [SignTool documentation](https://learn.microsoft.com/en-us/windows/desktop/SecCrypto/signtool) · [SmartScreen reputation](https://learn.microsoft.com/windows/apps/package-and-deploy/smartscreen-reputation)
 
 The build prints the installer path and SHA-256 after testing the extracted payload. To rerun the packaged Windows self-test:
 

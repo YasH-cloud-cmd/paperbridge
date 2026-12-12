@@ -549,7 +549,7 @@ internal sealed class PrintEngine : IDisposable
     private static void ValidateFile(AuthorizedFile file)
     {
         if (!Uri.TryCreate(file.OriginUrl, UriKind.Absolute, out var url) || url.Scheme != "https" ||
-            !Loopback.IsPaperPrintOrigin(url.GetLeftPart(UriPartial.Authority)) || !url.IsDefaultPort || url.UserInfo.Length != 0 ||
+            !Loopback.IsFileTicketOrigin(url.GetLeftPart(UriPartial.Authority)) || !url.IsDefaultPort || url.UserInfo.Length != 0 ||
             url.Query.Length != 0 || url.Fragment.Length != 0 ||
             !System.Text.RegularExpressions.Regex.IsMatch(url.AbsolutePath, @"\A/api/public/print-file/[a-f0-9]{64}\.[a-z0-9]{1,5}\z") ||
             string.IsNullOrEmpty(file.Extension) || file.Extension[0] != '.' ||

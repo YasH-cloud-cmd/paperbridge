@@ -92,8 +92,10 @@ internal sealed class StatusWindow : Window
             expiry.Interval = pending.Expires - DateTimeOffset.UtcNow;
             expiry.Start();
         }
+        catch (OperationCanceledException)
+        { pairStatus.Text = $"PaperPrint did not respond in {SignerConfiguration.DownloadTimeout.TotalSeconds:g} seconds. Check the shop’s internet connection and try again."; }
         catch (Exception error) when (error is InvalidOperationException or System.Net.Http.HttpRequestException or
-            OperationCanceledException or System.IO.IOException or UnauthorizedAccessException or System.Text.Json.JsonException or
+            System.IO.IOException or UnauthorizedAccessException or System.Text.Json.JsonException or
             System.Security.Cryptography.CryptographicException)
         { pairStatus.Text = "Could not prepare a code. Check the network and PaperPrint signer endpoint."; }
         finally { pair.IsEnabled = station.Listening; }
